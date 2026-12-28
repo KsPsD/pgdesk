@@ -41,6 +41,18 @@ cat >"$PGDESK_CONFIG" <<J
 {"test": {"host": "localhost", "port": $PGDESK_TEST_PORT, "dbname": "postgres", "user": "reader",
   "ca_file": "$work/ca.crt", "password_command": ["printf", "reader-pw"]}}
 J
-cargo test -p pgdesk-postgres --test live -- --ignored
+# ssh 자리에 두는 시험용 명령. `-W 주소:포트` 만 잇고 `down` 은 실패한다.
+mkdir "$work/bin"
+cat >"$work/bin/ssh" <<'S'
+#!/bin/sh
+while [ "$1" != -- ]; do
+  [ "$1" != -W ] || to=$2
+  shift
+done
+[ "$2" = box ] || exit 255
+exec nc "${to%:*}" "${to##*:}"
+S
+chmod +x "$work/bin/ssh"
+PATH="$work/bin:$PATH" cargo test -p pgdesk-postgres --test live -- --ignored
 # CLI 를 거친 전체 경로
 cargo run -q -p pgdesk-agent -- --connection test browse app people --max-rows 1

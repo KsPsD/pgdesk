@@ -2,6 +2,7 @@
 
 mod config;
 mod source;
+mod ssh;
 
 pub use config::Connection;
 pub use source::PgSource;

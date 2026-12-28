@@ -34,6 +34,12 @@ pub struct Connection {
     /// 시스템 인증서 대신 믿을 CA (PEM).
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
+    /// 이 SSH 서버를 거친다. `host` 와 `port` 는 그 서버에서 본 주소다.
+    #[serde(default)]
+    pub ssh: Option<String>,
+    /// 인증서에서 확인할 이름. SSH 너머의 `host` 가 `localhost` 일 때 쓴다.
+    #[serde(default)]
+    pub tls_name: Option<String>,
     /// 셸을 거치지 않고 실행한다.
     #[serde(default)]
     pub password_command: Option<Vec<String>>,
@@ -76,6 +82,15 @@ impl Connection {
             || matches!(found.host.as_str(), "localhost" | "127.0.0.1" | "::1");
         if found.tls == Tls::Disable && !local {
             return Err(invalid("TLS 는 이 컴퓨터 안의 연결에서만 끌 수 있습니다"));
+        }
+        if let Some(ssh) = &found.ssh {
+            if ssh.is_empty() || ssh.starts_with('-') || found.host.starts_with('/') {
+                return Err(invalid(
+                    "ssh 에는 user@host 를, host 에는 그 서버에서 본 주소를 적으세요",
+                ));
+            }
+        } else if found.tls_name.is_some() {
+            return Err(invalid("tls_name 은 ssh 와 함께만 쓸 수 있습니다"));
         }
         Ok(found)
     }
@@ -165,6 +180,17 @@ mod tests {
         assert!(with("db.example.com").is_err());
         let plain = parse(r#""host":"db.example.com","dbname":"d","user":"u""#).unwrap();
         assert_eq!(plain.tls, Tls::Verify);
+    }
+
+    #[test]
+    fn ssh_takes_a_destination_not_an_option() {
+        let with = |ssh, rest| parse(&format!(r#""dbname":"d","user":"u","ssh":"{ssh}",{rest}"#));
+        assert!(with("me@box", r#""host":"localhost","tls_name":"db.example.com""#).is_ok());
+        assert!(with("-oProxyCommand=x", r#""host":"localhost""#).is_err());
+        assert!(with("me@box", r#""host":"/tmp""#).is_err());
+        // SSH 서버에서 DB 까지도 평문이면 안 된다.
+        assert!(with("me@box", r#""host":"db.example.com","tls":"disable""#).is_err());
+        assert!(parse(r#""host":"h","dbname":"d","user":"u","tls_name":"n""#).is_err());
     }
 
     #[tokio::test]

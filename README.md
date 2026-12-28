@@ -38,6 +38,8 @@ echo 'select 1' | pgdesk sql
    }
    ```
 
+   SSH 서버를 거치려면 `"ssh": "user@server"` 를 더한다. `host` 와 `port` 는 그 서버에서 본 주소다. `host` 가 `localhost` 면 인증서의 이름을 `"tls_name"` 에 적는다. 비밀번호를 묻지 않는 SSH 접속이 이미 돼 있어야 한다.
+
    맥 앱에서 켜면 셸의 `PATH` 가 없으므로 Homebrew 명령은 전체 경로로 적는다.
 
    기본은 인증서까지 확인하는 TLS 다. 사설 CA 는 `"ca_file"`, 이 컴퓨터 안의 연결은 `"tls": "disable"` 을 쓴다.

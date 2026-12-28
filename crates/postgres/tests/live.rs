@@ -29,6 +29,15 @@ fn client() -> Client {
     client_for(connection("reader", "reader-pw"))
 }
 
+/// 시험용 `ssh` 는 `check-postgres.sh` 가 PATH 에 둔다.
+fn over_ssh(password: &str) -> Connection {
+    let mut connection = connection("reader", password);
+    connection.host = "127.0.0.1".into();
+    connection.ssh = Some("box".into());
+    connection.tls_name = Some("localhost".into());
+    connection
+}
+
 fn table(name: &str) -> TableRef {
     TableRef { schema: "app".into(), name: name.into() }
 }
@@ -218,9 +227,11 @@ async fn sleepers(client: &Client) -> Value {
 #[tokio::test]
 #[ignore = "실제 서버가 필요하다"]
 async fn cancel_and_timeout_stop_the_query_on_the_server() {
-    let (client, watcher) = (client(), client());
+    let watcher = client();
+    let (direct, ssh) = (client(), client_for(over_ssh("reader-pw")));
     // 앞은 커서로, 뒤는 포털로 읽는다.
-    for text in ["SELECT pg_sleep(30)", "SELECT pg_sleep(30)::text"] {
+    let texts = ["SELECT pg_sleep(30)", "SELECT pg_sleep(30)::text"];
+    for (client, text) in [&direct, &ssh].into_iter().flat_map(|c| texts.map(|t| (c, t))) {
         let slow = || Command::Sql { text: text.into(), limits: LIMITS };
         let pending = client.start(slow(), TIMEOUT).unwrap();
         let started = Instant::now();
@@ -236,7 +247,7 @@ async fn cancel_and_timeout_stop_the_query_on_the_server() {
         let timed = client.call(slow(), Duration::from_millis(500)).await;
         assert_eq!(timed, Err(DbError::TimedOut));
         assert_eq!(sleepers(&watcher).await, Value::Int(0));
-        assert!(sql(&client, "SELECT 1").await.is_ok());
+        assert!(sql(client, "SELECT 1").await.is_ok());
     }
 }
 
@@ -267,16 +278,24 @@ async fn unsafe_or_broken_connections_are_refused_without_leaking() {
     wrong_name.host = "127.0.0.1".into();
     let mut closed = connection("reader", "reader-pw");
     closed.port = 1;
+    let mut ssh_name = over_ssh("reader-pw");
+    ssh_name.tls_name = None;
+    let mut ssh_down = over_ssh("reader-pw");
+    ssh_down.ssh = Some("down".into());
     for (case, connection) in [
         ("superuser", connection("boss", "boss-pw")),
         ("password", connection("reader", "wrong-pw")),
         ("unknown CA", untrusted),
         ("certificate name", wrong_name),
         ("closed port", closed),
+        ("password over ssh", over_ssh("wrong-pw")),
+        ("certificate name over ssh", ssh_name),
+        ("ssh down", ssh_down),
     ] {
         let error = client_for(connection).call(Command::Tables, TIMEOUT).await.unwrap_err();
         assert_eq!(error.code(), "connect_failed", "{case}: {error:?}");
         let text = error.to_string();
+        assert_eq!(text.contains("SSH"), case == "ssh down", "{case}: {text}");
         assert!(!text.contains("reader") && !text.contains("-pw"), "{case}: {text}");
     }
 }

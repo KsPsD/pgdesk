@@ -1,4 +1,5 @@
 use crate::Connection;
+use crate::ssh::{self, Ssh};
 use pgdesk_core::{
     BrowseRequest, Column, ColumnType, DataSource, DbError, Limits, OpContext, Page, RowBuffer,
     SqlOutcome, TableInfo, TableRef, Value, browse_sql,
@@ -8,8 +9,9 @@ use std::pin::pin;
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
-use tokio_postgres::{Client, SimpleQueryMessage, Transaction};
+use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, Transaction};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// 취소 신호를 확인하는 간격.
@@ -60,6 +62,8 @@ SELECT EXISTS (
 struct Live {
     client: Client,
     tls: MakeRustlsConnect,
+    /// 버리면 SSH 도 끝난다.
+    _ssh: Option<Ssh>,
 }
 
 /// 연결 하나. 처음 쓸 때 접속하고, 취소했거나 끊긴 연결은 다음 요청에서 새로 연다.
@@ -98,7 +102,7 @@ impl PgSource {
                 tokio::select! {
                     result = &mut task => (result, true),
                     stopped = expired(ctx) => {
-                        let _ = timeout(GRACE, cancel.cancel_query(live.tls.clone())).await;
+                        let _ = timeout(GRACE, stop(&self.connection, &cancel, &live.tls)).await;
                         let result = match timeout(GRACE, &mut task).await {
                             // 취소보다 먼저 끝났으면 실제 결과를 알린다.
                             Ok(Ok(value)) => Ok(value),
@@ -130,19 +134,56 @@ async fn expired(ctx: &OpContext) -> DbError {
     }
 }
 
+/// SSH 너머의 인증서를 확인할 TLS. 형식은 연결과 취소가 같다.
+fn tls_over_ssh(
+    connection: &Connection,
+    tls: &MakeRustlsConnect,
+) -> Result<<MakeRustlsConnect as MakeTlsConnect<ssh::Stream>>::TlsConnect, DbError> {
+    let name = connection.tls_name.as_ref().unwrap_or(&connection.host);
+    MakeTlsConnect::<ssh::Stream>::make_tls_connect(&mut tls.clone(), name)
+        .map_err(|_| DbError::Internal)
+}
+
+/// 서버에 취소를 요청한다. 결과는 원래 쿼리 쪽에서 확인한다.
+async fn stop(
+    connection: &Connection,
+    cancel: &CancelToken,
+    tls: &MakeRustlsConnect,
+) -> Result<(), DbError> {
+    match &connection.ssh {
+        None => cancel.cancel_query(tls.clone()).await.map_err(failed),
+        Some(destination) => {
+            let tls = tls_over_ssh(connection, tls)?;
+            let (_ssh, stream) = ssh::open(destination, connection)?;
+            cancel.cancel_query_raw(stream, tls).await.map_err(failed)
+        }
+    }
+}
+
 async fn connect(connection: &Connection) -> Result<Live, DbError> {
     let tls = connection.tls_connector()?;
     let config = connection.driver_config().await?;
-    let (client, driver) = config.connect(tls.clone()).await.map_err(|e| {
-        // 원래 문구에는 사용자나 호스트 이름이 들어 있다.
-        DbError::Connect(match e.code().map(|c| c.code()) {
-            Some(code) if code.starts_with("28") => "인증에 실패했습니다",
-            Some("3D000") => "데이터베이스가 없습니다",
-            Some(_) => "서버가 연결을 거절했습니다",
-            None => "서버에 연결하지 못했습니다. 주소와 TLS 설정을 확인하세요",
-        })
-    })?;
-    tokio::spawn(driver);
+    let (client, ssh) = match &connection.ssh {
+        None => {
+            let (client, driver) = config.connect(tls.clone()).await.map_err(refused)?;
+            tokio::spawn(driver);
+            (client, None)
+        }
+        Some(destination) => {
+            let over = tls_over_ssh(connection, &tls)?;
+            let (mut ssh, stream) = ssh::open(destination, connection)?;
+            match config.connect_raw(stream, over).await {
+                Ok((client, driver)) => {
+                    tokio::spawn(driver);
+                    (client, Some(ssh))
+                }
+                Err(e) if e.code().is_none() => {
+                    return Err(ssh.failure().await.unwrap_or_else(|| refused(e)));
+                }
+                Err(e) => return Err(refused(e)),
+            }
+        }
+    };
     client
         .batch_execute(
             "SET default_transaction_read_only = on; SET DateStyle = 'ISO, YMD'; \
@@ -158,7 +199,18 @@ async fn connect(connection: &Connection) -> Result<Live, DbError> {
             "슈퍼유저나 서버 파일·프로그램 권한이 있는 계정은 쓸 수 없습니다. 읽기 전용 계정을 만드세요",
         ));
     }
-    Ok(Live { client, tls })
+    Ok(Live { client, tls, _ssh: ssh })
+}
+
+/// 원래 문구에는 사용자나 호스트 이름이 들어 있다.
+#[allow(clippy::needless_pass_by_value)]
+fn refused(error: tokio_postgres::Error) -> DbError {
+    DbError::Connect(match error.code().map(|c| c.code()) {
+        Some(code) if code.starts_with("28") => "인증에 실패했습니다",
+        Some("3D000") => "데이터베이스가 없습니다",
+        Some(_) => "서버가 연결을 거절했습니다",
+        None => "서버에 연결하지 못했습니다. 주소와 TLS 설정을 확인하세요",
+    })
 }
 
 async fn read_only<T>(
