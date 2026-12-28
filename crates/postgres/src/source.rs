@@ -154,8 +154,11 @@ async fn stop(
         None => cancel.cancel_query(tls.clone()).await.map_err(failed),
         Some(destination) => {
             let tls = tls_over_ssh(connection, tls)?;
-            let (_ssh, stream) = ssh::open(destination, connection)?;
-            cancel.cancel_query_raw(stream, tls).await.map_err(failed)
+            let (mut ssh, stream) = ssh::open(destination, connection)?;
+            cancel.cancel_query_raw(stream, tls).await.map_err(failed)?;
+            // 바로 버리면 취소 요청이 서버에 닿기 전에 SSH 가 죽는다.
+            ssh.finished().await;
+            Ok(())
         }
     }
 }

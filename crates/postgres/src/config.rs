@@ -56,6 +56,17 @@ fn invalid(message: impl Into<String>) -> DbError {
 impl Connection {
     /// `PGDESK_CONFIG` 또는 `~/.config/pgdesk/connections.json` 에서 읽는다.
     pub fn load(name: &str) -> Result<Self, DbError> {
+        Self::parse(&Self::read()?, name)
+    }
+
+    /// 고를 수 있는 이름. 설정이 없거나 잘못됐으면 비어 있다.
+    pub fn names() -> Vec<String> {
+        let all: BTreeMap<String, serde::de::IgnoredAny> =
+            Self::read().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        all.into_keys().collect()
+    }
+
+    fn read() -> Result<String, DbError> {
         let path = std::env::var_os("PGDESK_CONFIG")
             .map(PathBuf::from)
             .or_else(|| {
@@ -63,10 +74,8 @@ impl Connection {
                 Some(PathBuf::from(home).join(".config/pgdesk/connections.json"))
             })
             .ok_or_else(|| invalid("HOME 이 없어 연결 설정을 찾지 못했습니다"))?;
-        let text = std::fs::read_to_string(path).map_err(|_| {
-            invalid("연결 설정 ~/.config/pgdesk/connections.json 을 읽지 못했습니다")
-        })?;
-        Self::parse(&text, name)
+        std::fs::read_to_string(path)
+            .map_err(|_| invalid("연결 설정 ~/.config/pgdesk/connections.json 을 읽지 못했습니다"))
     }
 
     pub fn parse(text: &str, name: &str) -> Result<Self, DbError> {

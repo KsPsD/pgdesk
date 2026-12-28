@@ -10,8 +10,8 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router, middleware};
 use pgdesk_core::{
-    BrowseRequest, CancelHandle, Client, Command, DataSource, DbError, Filter, FilterOp, Limits,
-    Output, TableInfo, TableRef, browse_sql, parse_value,
+    BrowseRequest, CancelHandle, Client, Command, DbError, Filter, FilterOp, Limits, Output,
+    TableInfo, TableRef, browse_sql, parse_value,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -25,42 +25,67 @@ const BROWSE_LIMITS: Limits = Limits { max_rows: 100, max_bytes: 1024 * 1024 };
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(10);
 const SQL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// 느린 SQL 이 탐색을 막지 않게 연결을 나눈다.
+pub struct Database {
+    pub browse: Client,
+    pub sql: Client,
+}
+
+type Open = dyn Fn(&str) -> Result<Database, DbError> + Send + Sync;
+
+/// 화면에서 고를 수 있는 원본. 모의 데이터의 이름은 `demo` 다.
+pub struct Sources {
+    /// 설정 파일을 고치면 다음 화면부터 보이도록 매번 부른다.
+    pub names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    pub open: Box<Open>,
+}
+
+struct Current {
+    name: String,
+    db: Database,
+}
+
 pub(crate) struct App {
-    /// 느린 SQL 이 탐색을 막지 않게 연결을 나눈다.
-    browse: Client,
-    sql: Client,
+    sources: Sources,
+    current: Mutex<Arc<Current>>,
     running: Mutex<HashMap<String, CancelHandle>>,
-    source_name: String,
     port: u16,
     token: String,
 }
 
+impl App {
+    /// 요청 하나는 처음 받은 원본을 끝까지 쓴다.
+    fn current(&self) -> Arc<Current> {
+        Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn nav(&self, current: &Current, tables: &[TableInfo], table: Option<&TableRef>) -> Nav {
+        Nav::new(&current.name, (self.sources.names)(), tables, table)
+    }
+}
+
 type Shared = State<Arc<App>>;
 
-pub fn app<S: DataSource>(
-    source: impl Fn() -> S + Clone + Send + Sync + 'static,
-    source_name: String,
-    port: u16,
-    token: String,
-) -> Router {
+pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<Router, DbError> {
+    let db = (sources.open)(&name)?;
     let state = Arc::new(App {
-        browse: Client::new(source.clone()),
-        sql: Client::new(source),
+        sources,
+        current: Mutex::new(Arc::new(Current { name, db })),
         running: Mutex::default(),
-        source_name,
         port,
         token,
     });
-    Router::new()
+    Ok(Router::new()
         .route("/", get(home))
         .route("/t/{schema}/{table}", get(table))
+        .route("/source", post(choose))
         .route("/sql", get(sql_page))
         .route("/sql/run", post(run_sql))
         .route("/sql/cancel", post(cancel_sql))
         .route("/style.css", get(|| asset("text/css", include_str!("../assets/style.css"))))
         .route("/app.js", get(|| asset("text/javascript", include_str!("../assets/app.js"))))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), security::guard))
-        .with_state(state)
+        .with_state(state))
 }
 
 async fn asset(kind: &'static str, body: &'static str) -> impl IntoResponse {
@@ -85,29 +110,47 @@ fn status(error: &DbError) -> StatusCode {
     }
 }
 
-async fn catalog(app: &App) -> Result<Vec<TableInfo>, DbError> {
-    match app.browse.call(Command::Tables, BROWSE_TIMEOUT).await? {
+#[derive(Deserialize)]
+struct ChooseForm {
+    source: String,
+}
+
+/// 실행 중이던 SQL 은 원래 원본에서 끝나고, 새 요청부터 고른 원본을 쓴다.
+async fn choose(State(app): Shared, Form(form): Form<ChooseForm>) -> Response {
+    match (app.sources.open)(&form.source) {
+        Ok(db) => {
+            let next = Arc::new(Current { name: form.source, db });
+            *app.current.lock().unwrap_or_else(PoisonError::into_inner) = next;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => (status(&e), e.to_string()).into_response(),
+    }
+}
+
+async fn catalog(current: &Current) -> Result<Vec<TableInfo>, DbError> {
+    match current.db.browse.call(Command::Tables, BROWSE_TIMEOUT).await? {
         Output::Tables(tables) => Ok(tables),
         _ => Err(DbError::Internal),
     }
 }
 
 async fn home(State(app): Shared) -> Response {
-    match catalog(&app).await {
-        Ok(tables) => page(
-            StatusCode::OK,
-            &HomePage { nav: Nav::new(&app.source_name, &tables, None), error: None },
-        ),
+    let current = app.current();
+    match catalog(&current).await {
+        Ok(tables) => {
+            page(StatusCode::OK, &HomePage { nav: app.nav(&current, &tables, None), error: None })
+        }
         Err(e) => page(
             status(&e),
-            &HomePage { nav: Nav::new(&app.source_name, &[], None), error: Some(e.to_string()) },
+            &HomePage { nav: app.nav(&current, &[], None), error: Some(e.to_string()) },
         ),
     }
 }
 
 async fn sql_page(State(app): Shared) -> Response {
-    let tables = catalog(&app).await.unwrap_or_default();
-    page(StatusCode::OK, &SqlPage { nav: Nav::new(&app.source_name, &tables, None) })
+    let current = app.current();
+    let tables = catalog(&current).await.unwrap_or_default();
+    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None) })
 }
 
 /// `c`, `o`, `v` 가 필터 한 줄, `a` 가 이어 읽을 키 하나다. 모두 되풀이될 수 있다.
@@ -173,16 +216,16 @@ async fn table(
     Path((schema, name)): Path<(String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let tables = match catalog(&app).await {
+    let current = app.current();
+    let tables = match catalog(&current).await {
         Ok(tables) => tables,
         Err(e) => {
-            let view =
-                HomePage { nav: Nav::new(&app.source_name, &[], None), error: Some(e.to_string()) };
+            let view = HomePage { nav: app.nav(&current, &[], None), error: Some(e.to_string()) };
             return page(status(&e), &view);
         }
     };
     let wanted = TableRef { schema, name };
-    let nav = Nav::new(&app.source_name, &tables, Some(&wanted));
+    let nav = app.nav(&current, &tables, Some(&wanted));
     let Some(info) = tables.iter().find(|t| t.table == wanted) else {
         let view = HomePage { nav, error: Some("테이블을 찾을 수 없습니다".into()) };
         return page(StatusCode::NOT_FOUND, &view);
@@ -194,7 +237,7 @@ async fn table(
         let query = browse_sql(info, &request)?;
         view.sql = query.text;
         view.params = query.params.iter().map(view::text).collect();
-        match app.browse.call(Command::Browse(request), BROWSE_TIMEOUT).await? {
+        match current.db.browse.call(Command::Browse(request), BROWSE_TIMEOUT).await? {
             Output::Page(page) => Ok(page),
             _ => Err(DbError::Internal),
         }
@@ -214,6 +257,8 @@ async fn table(
 
 #[derive(Deserialize)]
 struct RunForm {
+    /// 화면에 보이던 원본. 다른 탭에서 바꿨으면 실행하지 않는다.
+    source: String,
     sql: String,
     /// 브라우저가 만든 임의의 이름. 취소할 때 쓴다.
     op: String,
@@ -237,6 +282,12 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
     if form.op.is_empty() || form.op.len() > 64 {
         return Err(DbError::InvalidRequest("실행 이름이 올바르지 않습니다".into()));
     }
+    let current = app.current();
+    if form.source != current.name {
+        return Err(DbError::InvalidRequest(
+            "다른 탭에서 연결을 바꿨습니다. 새로고침한 뒤 실행하세요".into(),
+        ));
+    }
     let limits = Limits { max_rows: form.max_rows, max_bytes: SQL_MAX_BYTES };
     let (pending, _registered) = {
         let mut running = app.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -244,7 +295,7 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
             return Err(DbError::InvalidRequest("이미 실행 중인 요청입니다".into()));
         }
         let command = Command::Sql { text: form.sql, limits };
-        let pending = app.sql.start(command, Duration::from_secs(form.timeout_s))?;
+        let pending = current.db.sql.start(command, Duration::from_secs(form.timeout_s))?;
         running.insert(form.op.clone(), pending.cancel_handle());
         (pending, Registered { app, op: form.op })
     };

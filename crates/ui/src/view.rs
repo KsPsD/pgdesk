@@ -30,6 +30,8 @@ fn path(table: &TableRef) -> String {
 
 pub struct Nav {
     pub source: String,
+    /// 이름, 보이는 글자, 지금 고른 것인지
+    pub sources: Vec<(String, String, bool)>,
     pub demo: bool,
     pub schemas: Vec<(String, Vec<NavTable>)>,
 }
@@ -41,7 +43,24 @@ pub struct NavTable {
 }
 
 impl Nav {
-    pub fn new(source: &str, tables: &[TableInfo], current: Option<&TableRef>) -> Self {
+    pub fn new(
+        source: &str,
+        names: Vec<String>,
+        tables: &[TableInfo],
+        current: Option<&TableRef>,
+    ) -> Self {
+        let mut sources: Vec<_> = std::iter::once("demo".to_owned())
+            .chain(names)
+            .map(|name| {
+                let label = if name == "demo" { "모의 데이터".into() } else { name.clone() };
+                let chosen = name == source;
+                (name, label, chosen)
+            })
+            .collect();
+        // 설정에서 지웠어도 지금 쓰는 연결은 보여 준다.
+        if !sources.iter().any(|s| s.2) {
+            sources.push((source.into(), source.into(), true));
+        }
         let mut sorted: Vec<_> = tables.iter().map(|t| &t.table).collect();
         sorted.sort();
         let mut schemas: Vec<(String, Vec<NavTable>)> = Vec::new();
@@ -56,7 +75,7 @@ impl Nav {
                 _ => schemas.push((table.schema.clone(), vec![item])),
             }
         }
-        Self { source: source.into(), demo: source == "demo", schemas }
+        Self { source: source.into(), sources, demo: source == "demo", schemas }
     }
 }
 

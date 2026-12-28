@@ -9,7 +9,13 @@
 </head>
 <body>
 <aside>
-  <header><a class="brand" href="/">pgdesk</a> <span class="tag">{% if nav.demo %}모의 데이터{% else %}{{ nav.source }}{% endif %} · 읽기 전용</span></header>
+  <header><a class="brand" href="/">pgdesk</a> <span class="tag">읽기 전용</span>
+    <select id="source" aria-label="연결" autocomplete="off">
+    {% for s in nav.sources %}<option value="{{ s.0 }}"{% if s.2 %} selected{% endif %}>{{ s.1 }}</option>
+    {% endfor %}
+    </select>
+    <p id="source-error" class="error" role="alert"></p>
+  </header>
   <a class="sql-link" href="/sql">SQL 실행</a>
   <input id="nav-search" type="search" placeholder="테이블 찾기" aria-label="테이블 찾기">
   <nav aria-label="테이블">

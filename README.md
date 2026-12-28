@@ -2,7 +2,7 @@
 
 PostgreSQL 스키마와 데이터를 읽기 전용으로 살펴보는 개인 도구. `--connection` 이 없으면 모의 데이터를 읽는다.
 
-- `pgdesk.app`: 더블클릭하면 브라우저로 열린다. 연결은 메뉴에서 고르고, 앱을 끝내면 서버도 끝난다. `./app/build.sh` 가 `~/Applications` 에 만든다
+- `pgdesk.app`: 더블클릭하면 브라우저로 열린다. 연결은 화면 왼쪽 위에서 고르고(다음에도 그 연결로 열린다), 앱을 끝내면 서버도 끝난다. `./app/build.sh` 가 `~/Applications` 에 만든다
 - `pgdesk-ui`: 같은 화면을 터미널에서 켠다 (출력된 주소로 연다)
 - `pgdesk`: JSON 을 내는 CLI
 - `pgdesk mcp`: 표준 입출력 MCP 서버

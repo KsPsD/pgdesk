@@ -8,6 +8,16 @@ $("#nav-search").addEventListener("input", (event) => {
   }
 });
 
+$("#source").addEventListener("change", async (event) => {
+  const body = new URLSearchParams({ source: event.target.value });
+  const error = await fetch("/source", { method: "POST", body }).then(
+    (r) => (r.ok ? "" : r.text()),
+    () => "pgdesk 서버에 연결하지 못했습니다",
+  );
+  if (error) $("#source-error").textContent = error;
+  else location.href = "/";
+});
+
 const filters = $("#filters");
 if (filters) {
   // NULL 조건에는 값이 없다. 이름을 남겨야 줄이 어긋나지 않으므로 readOnly 로 둔다.

@@ -86,9 +86,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do { try process.run() } catch { return fail(error.localizedDescription) }
         (server, input) = (process, stdin)
         DispatchQueue.global().async {
-            // 주소 한 줄이 오거나, 시작하지 못하고 끝나면 빈 값이 온다.
-            let line = String(decoding: stdout.fileHandleForReading.availableData, as: UTF8.self)
-            let url = URL(string: line.trimmingCharacters(in: .whitespacesAndNewlines))
+            // 첫 줄은 주소다. 시작하지 못하고 끝나면 줄이 없다.
+            var lines = Lines(file: stdout.fileHandleForReading)
+            let url = lines.next().flatMap { URL(string: $0) }
             let reason = url?.host == "127.0.0.1" ? "" :
                 String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             DispatchQueue.main.async {
@@ -96,6 +96,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let url, url.host == "127.0.0.1" else { return self.fail(reason) }
                 self.page = url
                 NSWorkspace.shared.open(url)
+            }
+            // 화면에서 연결을 바꾸면 한 줄씩 온다.
+            while let line = lines.next() {
+                guard line.hasPrefix("connection ") else { continue }
+                let name = String(line.dropFirst("connection ".count))
+                DispatchQueue.main.async {
+                    if self.server === process { self.chosen = name == "demo" ? nil : name }
+                }
             }
         }
     }
@@ -106,6 +114,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = reason
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+}
+
+struct Lines: IteratorProtocol {
+    let file: FileHandle
+    var buffer = Data()
+
+    mutating func next() -> String? {
+        while true {
+            if let end = buffer.firstIndex(of: 10) {
+                let line = String(decoding: buffer[..<end], as: UTF8.self)
+                buffer = Data(buffer[(end + 1)...])
+                return line
+            }
+            let more = file.availableData
+            if more.isEmpty { return nil }
+            buffer.append(more)
+        }
     }
 }
 

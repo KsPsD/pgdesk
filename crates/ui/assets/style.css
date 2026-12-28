@@ -16,7 +16,7 @@ h1 { font-size: 1.25rem; margin: 0; } h1 span { color: var(--dim); font-weight: 
 p { margin: 0; }
 a { color: var(--accent); }
 input, select, button, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: .3rem .5rem; }
-#nav-search { width: 100%; }
+#nav-search, #source { width: 100%; }
 textarea { width: 100%; font-family: var(--mono); resize: vertical; }
 button { cursor: pointer; } button:disabled { opacity: .5; cursor: default; }
 .primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 임시 PostgreSQL 을 띄워 어댑터를 시험하고 지운다. Docker 와 openssl 이 필요하다.
+# 임시 PostgreSQL 을 띄워 어댑터를 시험하고 지운다. Docker, openssl, python3 이 필요하다.
 set -eu
 cd "$(dirname "$0")"
 image=${PGDESK_TEST_IMAGE:-postgres:16-alpine}
@@ -50,7 +50,19 @@ while [ "$1" != -- ]; do
   shift
 done
 [ "$2" = box ] || exit 255
-exec nc "${to%:*}" "${to##*:}"
+# 실제 SSH 처럼 보낸 것이 늦게 닿는다. 그 전에 이 프로세스를 죽이면 사라진다.
+exec python3 -c '
+import os, socket, sys, threading, time
+server = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+def send():
+    while data := os.read(0, 65536):
+        time.sleep(0.05)
+        server.sendall(data)
+    server.shutdown(socket.SHUT_WR)
+threading.Thread(target=send, daemon=True).start()
+while data := server.recv(65536):
+    os.write(1, data)
+' "${to%:*}" "${to##*:}"
 S
 chmod +x "$work/bin/ssh"
 PATH="$work/bin:$PATH" cargo test -p pgdesk-postgres --test live -- --ignored

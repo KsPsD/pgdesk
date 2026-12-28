@@ -3,6 +3,7 @@
 {% block main %}
 <h1>SQL</h1>
 <form id="sql-form">
+  <input type="hidden" name="source" value="{{ nav.source }}">
   <textarea name="sql" rows="8" spellcheck="false" autocomplete="off" aria-label="SQL" required></textarea>
   <div class="bar">
     <button class="primary" id="run">실행</button>

@@ -1,6 +1,8 @@
 //! 실제 TCP 로 서버를 시험한다.
 
 use pgdesk_core::fake::FakeSource;
+use pgdesk_core::{Client, DbError};
+use pgdesk_ui::{Database, Sources};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -11,7 +13,17 @@ const TOKEN: &str = "test-token";
 async fn start() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app = pgdesk_ui::app(FakeSource::default, "demo".into(), port, TOKEN.into());
+    let sources = Sources {
+        names: Box::new(|| vec!["other".into()]),
+        open: Box::new(|name| match name {
+            "demo" | "other" => Ok(Database {
+                browse: Client::new(FakeSource::default),
+                sql: Client::new(FakeSource::default),
+            }),
+            _ => Err(DbError::InvalidRequest("그 이름의 연결 설정이 없습니다".into())),
+        }),
+    };
+    let app = pgdesk_ui::app(sources, "demo".into(), port, TOKEN.into()).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
     port
 }
@@ -51,7 +63,7 @@ async fn post(port: u16, path: &str, body: &str) -> (u16, String) {
 }
 
 fn run_body(sql: &str, op: &str) -> String {
-    format!("sql={sql}&op={op}&max_rows=100&timeout_s=60")
+    format!("source=demo&sql={sql}&op={op}&max_rows=100&timeout_s=60")
 }
 
 #[tokio::test]
@@ -147,4 +159,23 @@ async fn closing_the_browser_cancels_sql() {
     let started = Instant::now();
     assert_eq!(post(port, "/sql/run", &run_body("select+1", "y")).await.0, 200);
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn choosing_a_source_applies_to_new_requests_and_stops_stale_tabs() {
+    let port = start().await;
+    let (_, before) = get(port, "/sql").await;
+    assert!(before.contains("<option value=\"demo\" selected>모의 데이터"));
+    assert!(before.contains("<option value=\"other\">other"));
+    assert_eq!(post(port, "/source", "source=nope").await.0, 400);
+    assert!(get(port, "/").await.1.contains("value=\"demo\" selected"));
+
+    assert_eq!(post(port, "/source", "source=other").await.0, 204);
+    let (_, after) = get(port, "/sql").await;
+    assert!(after.contains("<option value=\"other\" selected>"));
+    assert!(after.contains("name=\"source\" value=\"other\""));
+    // 바꾸기 전에 열어 둔 화면
+    let (code, stale) = post(port, "/sql/run", &run_body("select+1", "a")).await;
+    assert_eq!(code, 400);
+    assert!(stale.contains("다른 탭에서 연결을 바꿨습니다"));
 }

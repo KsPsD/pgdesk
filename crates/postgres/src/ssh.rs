@@ -37,6 +37,11 @@ pub(crate) fn open(destination: &str, to: &Connection) -> Result<(Ssh, Stream), 
 }
 
 impl Ssh {
+    /// 보낸 것이 모두 전달되고 서버가 연결을 닫을 때까지 기다린다.
+    pub(crate) async fn finished(&mut self) {
+        let _ = self.0.wait().await;
+    }
+
     /// 접속에 실패했을 때, SSH 가 원인이면 그 오류를 준다.
     pub(crate) async fn failure(&mut self) -> Option<DbError> {
         let status = timeout(Duration::from_millis(500), self.0.wait()).await.ok()?.ok()?;

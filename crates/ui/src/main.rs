@@ -1,5 +1,7 @@
 use clap::Parser;
-use std::io::Read;
+use pgdesk_core::Client;
+use pgdesk_ui::{Database, Sources};
+use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
 use tokio::net::TcpListener;
@@ -30,7 +32,8 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let (name, open) = pgdesk_postgres::open(cli.connection.as_deref())?;
+    // 이름이 틀렸으면 주소를 내기 전에 알린다.
+    let (name, _) = pgdesk_postgres::open(cli.connection.as_deref())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port))
         .await
         .map_err(|e| format!("{} 포트를 열지 못했습니다: {e}", cli.port))?;
@@ -44,6 +47,15 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let port = listener.local_addr()?.port();
     let token = pgdesk_ui::new_token()?;
     println!("http://127.0.0.1:{port}/?token={token}");
-    axum::serve(listener, pgdesk_ui::app(open, name, port, token)).await?;
+    let sources = Sources {
+        names: Box::new(pgdesk_postgres::Connection::names),
+        open: Box::new(|name| {
+            let (_, open) = pgdesk_postgres::open((name != "demo").then_some(name))?;
+            // 맥 앱이 읽어 다음에도 같은 연결로 연다.
+            let _ = writeln!(std::io::stdout(), "connection {name}");
+            Ok(Database { browse: Client::new(open.clone()), sql: Client::new(open) })
+        }),
+    };
+    axum::serve(listener, pgdesk_ui::app(sources, name, port, token)?).await?;
     Ok(())
 }
