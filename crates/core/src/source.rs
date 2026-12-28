@@ -34,7 +34,12 @@ pub enum DbError {
     Cancelled,
     TimedOut,
     ConnectionLost,
-    Server { sqlstate: String, message: String },
+    /// 처음부터 연결하지 못했다. 이유는 정해진 문구만 쓴다.
+    Connect(&'static str),
+    Server {
+        sqlstate: String,
+        message: String,
+    },
     InvalidRequest(String),
     Internal,
 }
@@ -45,6 +50,7 @@ impl DbError {
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timeout",
             Self::ConnectionLost => "connection_lost",
+            Self::Connect(_) => "connect_failed",
             Self::Server { .. } => "server_error",
             Self::InvalidRequest(_) => "invalid_request",
             Self::Internal => "internal",
@@ -60,6 +66,7 @@ impl fmt::Display for DbError {
             Self::ConnectionLost => {
                 f.write_str("연결이 끊겼습니다. 자동으로 다시 실행하지 않습니다")
             }
+            Self::Connect(reason) => f.write_str(reason),
             Self::Server { sqlstate, message } => write!(f, "서버 오류 {sqlstate}: {message}"),
             Self::InvalidRequest(message) => f.write_str(message),
             Self::Internal => f.write_str("내부 오류로 작업을 끝내지 못했습니다"),
@@ -77,6 +84,10 @@ pub struct OpContext {
 }
 
 impl OpContext {
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
     pub fn check(&self) -> Result<(), DbError> {
         if self.cancel.load(Ordering::SeqCst) {
             Err(DbError::Cancelled)
@@ -99,4 +110,21 @@ pub trait DataSource: Send + 'static {
         limits: Limits,
         ctx: &OpContext,
     ) -> Result<SqlOutcome, DbError>;
+}
+
+impl DataSource for Box<dyn DataSource> {
+    fn tables(&mut self, ctx: &OpContext) -> Result<Vec<TableInfo>, DbError> {
+        (**self).tables(ctx)
+    }
+    fn browse(&mut self, request: &BrowseRequest, ctx: &OpContext) -> Result<Page, DbError> {
+        (**self).browse(request, ctx)
+    }
+    fn run_read_only(
+        &mut self,
+        sql: &str,
+        limits: Limits,
+        ctx: &OpContext,
+    ) -> Result<SqlOutcome, DbError> {
+        (**self).run_read_only(sql, limits, ctx)
+    }
 }

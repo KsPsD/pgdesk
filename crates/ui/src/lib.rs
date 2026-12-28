@@ -30,6 +30,7 @@ pub(crate) struct App {
     browse: Client,
     sql: Client,
     running: Mutex<HashMap<String, CancelHandle>>,
+    source_name: String,
     port: u16,
     token: String,
 }
@@ -38,6 +39,7 @@ type Shared = State<Arc<App>>;
 
 pub fn app<S: DataSource>(
     source: impl Fn() -> S + Clone + Send + Sync + 'static,
+    source_name: String,
     port: u16,
     token: String,
 ) -> Router {
@@ -45,6 +47,7 @@ pub fn app<S: DataSource>(
         browse: Client::new(source.clone()),
         sql: Client::new(source),
         running: Mutex::default(),
+        source_name,
         port,
         token,
     });
@@ -75,7 +78,7 @@ fn status(error: &DbError) -> StatusCode {
     match error {
         DbError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
         DbError::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-        DbError::ConnectionLost => StatusCode::BAD_GATEWAY,
+        DbError::ConnectionLost | DbError::Connect(_) => StatusCode::BAD_GATEWAY,
         DbError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         // 서버가 SQL 을 거절했거나 사용자가 취소한 것은 정상적인 결과다.
         DbError::Server { .. } | DbError::Cancelled => StatusCode::OK,
@@ -91,16 +94,20 @@ async fn catalog(app: &App) -> Result<Vec<TableInfo>, DbError> {
 
 async fn home(State(app): Shared) -> Response {
     match catalog(&app).await {
-        Ok(tables) => page(StatusCode::OK, &HomePage { nav: Nav::new(&tables, None), error: None }),
-        Err(e) => {
-            page(status(&e), &HomePage { nav: Nav::new(&[], None), error: Some(e.to_string()) })
-        }
+        Ok(tables) => page(
+            StatusCode::OK,
+            &HomePage { nav: Nav::new(&app.source_name, &tables, None), error: None },
+        ),
+        Err(e) => page(
+            status(&e),
+            &HomePage { nav: Nav::new(&app.source_name, &[], None), error: Some(e.to_string()) },
+        ),
     }
 }
 
 async fn sql_page(State(app): Shared) -> Response {
     let tables = catalog(&app).await.unwrap_or_default();
-    page(StatusCode::OK, &SqlPage { nav: Nav::new(&tables, None) })
+    page(StatusCode::OK, &SqlPage { nav: Nav::new(&app.source_name, &tables, None) })
 }
 
 /// `c`, `o`, `v` 가 필터 한 줄, `a` 가 이어 읽을 키 하나다. 모두 되풀이될 수 있다.
@@ -169,12 +176,13 @@ async fn table(
     let tables = match catalog(&app).await {
         Ok(tables) => tables,
         Err(e) => {
-            let view = HomePage { nav: Nav::new(&[], None), error: Some(e.to_string()) };
+            let view =
+                HomePage { nav: Nav::new(&app.source_name, &[], None), error: Some(e.to_string()) };
             return page(status(&e), &view);
         }
     };
     let wanted = TableRef { schema, name };
-    let nav = Nav::new(&tables, Some(&wanted));
+    let nav = Nav::new(&app.source_name, &tables, Some(&wanted));
     let Some(info) = tables.iter().find(|t| t.table == wanted) else {
         let view = HomePage { nav, error: Some("테이블을 찾을 수 없습니다".into()) };
         return page(StatusCode::NOT_FOUND, &view);

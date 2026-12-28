@@ -121,8 +121,9 @@ fn browse_sql_binds_values_and_uses_keyset() {
     let query = browse_sql(&customers(), &request).unwrap();
     assert_eq!(
         query.text,
-        "SELECT \"id\", \"name\", \"city\", \"active\" FROM \"demo\".\"customers\" \
-         WHERE strpos(\"name\", $1::text) > 0 AND (\"id\") > ($2::int8) ORDER BY \"id\" LIMIT 101"
+        "SELECT t.\"id\", t.\"name\", t.\"city\", t.\"active\" FROM \"demo\".\"customers\" AS t \
+         WHERE strpos(t.\"name\"::text, $1::text) > 0 AND (t.\"id\") > ($2::int8) \
+         ORDER BY t.\"id\" LIMIT 101"
     );
     assert_eq!(query.params, vec![hostile, Value::Int(7)]);
 }
@@ -228,4 +229,17 @@ fn panicking_source_still_answers_every_request() {
     session.submit(2, Command::Tables, SECOND);
     assert_eq!(next(&rx).result, Err(DbError::Internal));
     assert_eq!(next(&rx).result, Err(DbError::ConnectionLost));
+}
+
+#[test]
+fn other_types_are_shown_as_text_but_compared_as_themselves() {
+    let mut info = customers();
+    info.columns[0].ty = ColumnType::Other;
+    info.columns[0].type_name = "numeric".into();
+    let mut request = browse("customers", LIMITS);
+    request.filters = vec![filter("id", FilterOp::Gt, Some(Value::Text("9.5".into())))];
+    let text = browse_sql(&info, &request).unwrap().text;
+    assert!(text.starts_with("SELECT t.\"id\"::text,"), "{text}");
+    assert!(text.contains("t.\"id\" > $1::text::numeric"), "{text}");
+    assert!(text.contains("ORDER BY t.\"id\" LIMIT"), "{text}");
 }

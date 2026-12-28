@@ -11,7 +11,7 @@ const TOKEN: &str = "test-token";
 async fn start() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app = pgdesk_ui::app(FakeSource::default, port, TOKEN.into());
+    let app = pgdesk_ui::app(FakeSource::default, "demo".into(), port, TOKEN.into());
     tokio::spawn(async move { axum::serve(listener, app).await });
     port
 }

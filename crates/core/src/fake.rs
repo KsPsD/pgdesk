@@ -17,7 +17,7 @@ pub struct FakeSource {
 }
 
 fn column(name: &str, ty: ColumnType, nullable: bool) -> Column {
-    Column { name: name.into(), ty, nullable }
+    Column { name: name.into(), ty, type_name: ty.sql_name().into(), nullable }
 }
 
 fn table(name: &str, columns: Vec<Column>, key: &[&str], rows: Vec<Vec<Value>>) -> FakeTable {

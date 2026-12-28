@@ -29,6 +29,8 @@ fn path(table: &TableRef) -> String {
 }
 
 pub struct Nav {
+    pub source: String,
+    pub demo: bool,
     pub schemas: Vec<(String, Vec<NavTable>)>,
 }
 
@@ -39,7 +41,7 @@ pub struct NavTable {
 }
 
 impl Nav {
-    pub fn new(tables: &[TableInfo], current: Option<&TableRef>) -> Self {
+    pub fn new(source: &str, tables: &[TableInfo], current: Option<&TableRef>) -> Self {
         let mut sorted: Vec<_> = tables.iter().map(|t| &t.table).collect();
         sorted.sort();
         let mut schemas: Vec<(String, Vec<NavTable>)> = Vec::new();
@@ -54,13 +56,13 @@ impl Nav {
                 _ => schemas.push((table.schema.clone(), vec![item])),
             }
         }
-        Self { schemas }
+        Self { source: source.into(), demo: source == "demo", schemas }
     }
 }
 
 pub struct Head {
     pub name: String,
-    pub ty: &'static str,
+    pub ty: String,
     pub key: bool,
     pub nullable: bool,
 }
@@ -93,7 +95,7 @@ impl Grid {
                 .enumerate()
                 .map(|(i, c)| Head {
                     name: c.name.clone(),
-                    ty: c.ty.sql_name(),
+                    ty: c.type_name.clone(),
                     key: key.contains(&i),
                     nullable: c.nullable,
                 })

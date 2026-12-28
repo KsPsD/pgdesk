@@ -1,4 +1,4 @@
-use crate::{ColumnType, DbError, Limits, TableInfo, TableRef, Value};
+use crate::{Column, ColumnType, DbError, Limits, TableInfo, TableRef, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
@@ -86,7 +86,8 @@ impl BrowseRequest {
                 (FilterOp::IsNull | FilterOp::NotNull, value) => value.is_none(),
                 (_, None) => false,
                 (FilterOp::Contains, Some(v)) => {
-                    column.ty == ColumnType::Text && v.has_type(column.ty)
+                    matches!(column.ty, ColumnType::Text | ColumnType::Other)
+                        && v.has_type(column.ty)
                 }
                 (FilterOp::Lt | FilterOp::Gt, Some(v)) => {
                     column.ty != ColumnType::Bool && v.has_type(column.ty)
@@ -116,7 +117,7 @@ impl BrowseRequest {
 /// 사용자가 입력한 글자를 컬럼 형식에 맞는 값으로 바꾼다.
 pub fn parse_value(ty: ColumnType, text: &str) -> Result<Value, DbError> {
     match ty {
-        ColumnType::Text => Ok(Value::Text(text.into())),
+        ColumnType::Text | ColumnType::Other => Ok(Value::Text(text.into())),
         ColumnType::Int8 => {
             text.trim().parse().map(Value::Int).map_err(|_| invalid("정수를 입력하세요"))
         }
@@ -142,47 +143,68 @@ fn quote_ident(name: &str) -> Result<String, DbError> {
     Ok(format!("\"{}\"", name.replace('"', "\"\"")))
 }
 
+/// `ORDER BY` 의 맨 이름은 형 변환한 출력 컬럼을 먼저 가리키므로 항상 테이블을 붙인다.
+fn qualified(name: &str) -> Result<String, DbError> {
+    Ok(format!("t.{}", quote_ident(name)?))
+}
+
 /// 페이지 조회 SQL. 더 있는지 알기 위해 한 행을 더 요청한다.
 pub fn browse_sql(info: &TableInfo, request: &BrowseRequest) -> Result<SqlQuery, DbError> {
     request.validate(info)?;
     let mut params = Vec::new();
-    let mut bind = |value: &Value, ty: ColumnType| {
+    let mut bind = |value: &Value, column: &Column| {
         params.push(value.clone());
-        format!("${}::{}", params.len(), ty.sql_name())
+        let base = format!("${}::{}", params.len(), column.ty.sql_name());
+        if column.ty == ColumnType::Other { format!("{base}::{}", column.type_name) } else { base }
     };
+    let find = |name: &str| info.column(name).ok_or_else(|| invalid("없는 컬럼입니다"));
 
+    let text_column = Column {
+        name: String::new(),
+        ty: ColumnType::Text,
+        type_name: "text".into(),
+        nullable: false,
+    };
     let mut conditions = Vec::new();
     for filter in &request.filters {
-        let name = quote_ident(&filter.column)?;
-        let ty = info.column(&filter.column).map_or(ColumnType::Text, |c| c.ty);
+        let name = qualified(&filter.column)?;
+        let column = find(&filter.column)?;
         conditions.push(match (filter.op, &filter.value) {
             (FilterOp::IsNull, _) => format!("{name} IS NULL"),
             (FilterOp::NotNull, _) => format!("{name} IS NOT NULL"),
             (_, None) => return Err(invalid("필터 값이 없습니다")),
-            (FilterOp::Eq, Some(v)) => format!("{name} = {}", bind(v, ty)),
-            (FilterOp::Ne, Some(v)) => format!("{name} <> {}", bind(v, ty)),
-            (FilterOp::Lt, Some(v)) => format!("{name} < {}", bind(v, ty)),
-            (FilterOp::Gt, Some(v)) => format!("{name} > {}", bind(v, ty)),
+            (FilterOp::Eq, Some(v)) => format!("{name} = {}", bind(v, column)),
+            (FilterOp::Ne, Some(v)) => format!("{name} <> {}", bind(v, column)),
+            (FilterOp::Lt, Some(v)) => format!("{name} < {}", bind(v, column)),
+            (FilterOp::Gt, Some(v)) => format!("{name} > {}", bind(v, column)),
             // LIKE 와 달리 % 와 _ 를 특별하게 다루지 않는다.
-            (FilterOp::Contains, Some(v)) => format!("strpos({name}, {}) > 0", bind(v, ty)),
+            (FilterOp::Contains, Some(v)) => {
+                format!("strpos({name}::text, {}) > 0", bind(v, &text_column))
+            }
         });
     }
 
-    let key = info.key.iter().map(|k| quote_ident(k)).collect::<Result<Vec<_>, _>>()?;
+    let key = info.key.iter().map(|k| qualified(k)).collect::<Result<Vec<_>, _>>()?;
     if let Some(after) = &request.after {
-        let marks: Vec<_> = info
+        let marks = info
             .key
             .iter()
             .zip(after)
-            .map(|(k, v)| bind(v, info.column(k).map_or(ColumnType::Text, |c| c.ty)))
-            .collect();
+            .map(|(k, v)| Ok(bind(v, find(k)?)))
+            .collect::<Result<Vec<_>, DbError>>()?;
         conditions.push(format!("({}) > ({})", key.join(", "), marks.join(", ")));
     }
 
-    let columns =
-        info.columns.iter().map(|c| quote_ident(&c.name)).collect::<Result<Vec<_>, _>>()?;
+    let columns = info
+        .columns
+        .iter()
+        .map(|c| {
+            let name = qualified(&c.name)?;
+            Ok(if c.ty == ColumnType::Other { format!("{name}::text") } else { name })
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
     let mut text = format!(
-        "SELECT {} FROM {}.{}",
+        "SELECT {} FROM {}.{} AS t",
         columns.join(", "),
         quote_ident(&info.table.schema)?,
         quote_ident(&info.table.name)?

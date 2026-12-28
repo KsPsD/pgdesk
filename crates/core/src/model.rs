@@ -18,6 +18,8 @@ pub enum ColumnType {
     Bool,
     Int8,
     Text,
+    /// 그 밖의 형식. 값은 PostgreSQL 이 글자로 바꾼 모양으로 다룬다.
+    Other,
 }
 
 impl ColumnType {
@@ -25,7 +27,7 @@ impl ColumnType {
         match self {
             Self::Bool => "bool",
             Self::Int8 => "int8",
-            Self::Text => "text",
+            Self::Text | Self::Other => "text",
         }
     }
 }
@@ -34,6 +36,8 @@ impl ColumnType {
 pub struct Column {
     pub name: String,
     pub ty: ColumnType,
+    /// 서버가 알려 준 형식 이름. `Other` 의 형 변환에 그대로 쓴다.
+    pub type_name: String,
     pub nullable: bool,
 }
 
@@ -69,7 +73,7 @@ impl Value {
             (self, ty),
             (Self::Bool(_), ColumnType::Bool)
                 | (Self::Int(_), ColumnType::Int8)
-                | (Self::Text(_), ColumnType::Text)
+                | (Self::Text(_), ColumnType::Text | ColumnType::Other)
         )
     }
 

@@ -1,0 +1,46 @@
+#!/bin/sh
+# 임시 PostgreSQL 을 띄워 어댑터를 시험하고 지운다. Docker 와 openssl 이 필요하다.
+set -eu
+cd "$(dirname "$0")"
+image=${PGDESK_TEST_IMAGE:-postgres:16-alpine}
+name=pgdesk-test-$$
+work=$(mktemp -d)
+trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+trap 'exit 1' INT TERM
+
+{
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj /CN=pgdesk-test-ca -keyout "$work/ca.key" -out "$work/ca.crt"
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj /CN=localhost -keyout "$work/server.key" -out "$work/server.csr"
+  printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' >"$work/ext"
+  openssl x509 -req -in "$work/server.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" \
+    -CAcreateserial -days 2 -extfile "$work/ext" -out "$work/server.crt"
+} 2>/dev/null
+
+docker create --name "$name" --memory 512m -e POSTGRES_PASSWORD=unused -p 127.0.0.1::5432 \
+  "$image" sh -c 'chown postgres /tls/server.key && chmod 600 /tls/server.key &&
+    exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key' \
+  >/dev/null
+mkdir "$work/tls"
+cp "$work/server.crt" "$work/server.key" "$work/tls/"
+docker cp "$work/tls" "$name:/tls" >/dev/null 2>&1
+docker cp crates/postgres/tests/fixture.sql "$name:/docker-entrypoint-initdb.d/fixture.sql" >/dev/null 2>&1
+docker start "$name" >/dev/null
+
+# 초기화 중에는 소켓만 열리므로 TCP 로 확인한다.
+tries=0
+until docker exec "$name" pg_isready -q -h 127.0.0.1; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 60 ] || { docker logs "$name" 2>&1 | tail -20; exit 1; }
+  sleep 0.5
+done
+PGDESK_TEST_PORT=$(docker port "$name" 5432/tcp | sed 's/.*://')
+export PGDESK_TEST_PORT PGDESK_TEST_CA="$work/ca.crt" PGDESK_CONFIG="$work/connections.json"
+cat >"$PGDESK_CONFIG" <<J
+{"test": {"host": "localhost", "port": $PGDESK_TEST_PORT, "dbname": "postgres", "user": "reader",
+  "ca_file": "$work/ca.crt", "password_command": ["printf", "reader-pw"]}}
+J
+cargo test -p pgdesk-postgres --test live -- --ignored
+# CLI 를 거친 전체 경로
+cargo run -q -p pgdesk-agent -- --connection test browse app people --max-rows 1

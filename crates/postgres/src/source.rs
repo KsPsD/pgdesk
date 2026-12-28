@@ -1,0 +1,397 @@
+use crate::Connection;
+use pgdesk_core::{
+    BrowseRequest, Column, ColumnType, DataSource, DbError, Limits, OpContext, Page, RowBuffer,
+    SqlOutcome, TableInfo, TableRef, Value, browse_sql,
+};
+use std::error::Error as _;
+use std::pin::pin;
+use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
+use tokio::time::{sleep, timeout};
+use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
+use tokio_postgres::{Client, SimpleQueryMessage, Transaction};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// 취소 신호를 확인하는 간격.
+const POLL: Duration = Duration::from_millis(20);
+/// 취소를 서버에 보낸 뒤 기다리는 시간. 넘기면 연결을 버린다.
+const GRACE: Duration = Duration::from_secs(2);
+/// 한 번에 받는 행 수. 한도에 닿으면 나머지는 서버에서 가져오지 않는다.
+const BATCH: i32 = 50;
+
+/// 읽을 수 있는 테이블의 컬럼과, 이어 읽기에 쓸 키.
+const CATALOG: &str = "
+SELECT n.nspname::text, c.relname::text, a.attname::text, a.atttypid,
+       pg_catalog.format_type(a.atttypid, -1), NOT a.attnotnull, COALESCE(k.names, '{}')
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+LEFT JOIN LATERAL (
+    SELECT x.names FROM (
+        SELECT i.indisprimary, i.indnkeyatts, i.indexrelid,
+               pg_catalog.array_agg(ka.attname::text ORDER BY p.pos) AS names,
+               pg_catalog.bool_and(ka.attnotnull) AS usable
+        FROM pg_catalog.pg_index i
+        CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS p(num, pos)
+        JOIN pg_catalog.pg_attribute ka ON ka.attrelid = i.indrelid AND ka.attnum = p.num
+        WHERE i.indrelid = c.oid AND i.indisunique AND i.indisvalid AND i.indimmediate
+          AND i.indpred IS NULL AND i.indexprs IS NULL AND p.pos <= i.indnkeyatts
+        GROUP BY i.indisprimary, i.indnkeyatts, i.indexrelid
+    ) x
+    WHERE x.usable
+    ORDER BY x.indisprimary DESC, x.indnkeyatts, x.indexrelid
+    LIMIT 1
+) k ON true
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+  AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+  AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+  AND ($1::text IS NULL OR (n.nspname = $1::text AND c.relname = $2::text))
+ORDER BY n.nspname, c.relname, a.attnum";
+
+/// 읽기 전용 트랜잭션으로도 막지 못하는 권한. `COPY … TO PROGRAM` 이 대표적이다.
+const TOO_POWERFUL: &str = "
+SELECT EXISTS (
+    SELECT FROM pg_catalog.pg_roles r
+    WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
+      AND (r.rolsuper OR r.rolname IN ('pg_execute_server_program', 'pg_write_server_files'))
+)";
+
+struct Live {
+    client: Client,
+    tls: MakeRustlsConnect,
+}
+
+/// 연결 하나. 처음 쓸 때 접속하고, 취소했거나 끊긴 연결은 다음 요청에서 새로 연다.
+pub struct PgSource {
+    connection: Connection,
+    runtime: Option<Runtime>,
+    live: Option<Live>,
+}
+
+impl PgSource {
+    pub fn new(connection: Connection) -> Self {
+        Self { connection, runtime: None, live: None }
+    }
+
+    fn run<T>(
+        &mut self,
+        ctx: &OpContext,
+        work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        if self.runtime.is_none() {
+            let runtime = Builder::new_current_thread().enable_all().build();
+            self.runtime = Some(runtime.map_err(|_| DbError::Internal)?);
+        }
+        let runtime = self.runtime.as_ref().ok_or(DbError::Internal)?;
+        runtime.block_on(async {
+            let mut live = match self.live.take() {
+                Some(live) if !live.client.is_closed() => live,
+                _ => tokio::select! {
+                    live = connect(&self.connection) => live?,
+                    stopped = expired(ctx) => return Err(stopped),
+                },
+            };
+            let cancel = live.client.cancel_token();
+            let (result, clean) = {
+                let mut task = pin!(read_only(&mut live.client, ctx, work));
+                tokio::select! {
+                    result = &mut task => (result, true),
+                    stopped = expired(ctx) => {
+                        let _ = timeout(GRACE, cancel.cancel_query(live.tls.clone())).await;
+                        let result = match timeout(GRACE, &mut task).await {
+                            // 취소보다 먼저 끝났으면 실제 결과를 알린다.
+                            Ok(Ok(value)) => Ok(value),
+                            Ok(Err(DbError::Server { sqlstate, .. })) if sqlstate == "57014" => {
+                                Err(stopped)
+                            }
+                            Ok(Err(error)) => Err(error),
+                            Err(_) => Err(stopped),
+                        };
+                        // 늦게 도착한 취소가 다음 쿼리를 멈추지 않게 이 연결은 버린다.
+                        (result, false)
+                    }
+                }
+            };
+            if clean && !live.client.is_closed() {
+                self.live = Some(live);
+            }
+            result
+        })
+    }
+}
+
+async fn expired(ctx: &OpContext) -> DbError {
+    loop {
+        if let Err(stopped) = ctx.check() {
+            return stopped;
+        }
+        sleep(POLL).await;
+    }
+}
+
+async fn connect(connection: &Connection) -> Result<Live, DbError> {
+    let tls = connection.tls_connector()?;
+    let config = connection.driver_config().await?;
+    let (client, driver) = config.connect(tls.clone()).await.map_err(|e| {
+        // 원래 문구에는 사용자나 호스트 이름이 들어 있다.
+        DbError::Connect(match e.code().map(|c| c.code()) {
+            Some(code) if code.starts_with("28") => "인증에 실패했습니다",
+            Some("3D000") => "데이터베이스가 없습니다",
+            Some(_) => "서버가 연결을 거절했습니다",
+            None => "서버에 연결하지 못했습니다. 주소와 TLS 설정을 확인하세요",
+        })
+    })?;
+    tokio::spawn(driver);
+    client
+        .batch_execute(
+            "SET default_transaction_read_only = on; SET DateStyle = 'ISO, YMD'; \
+             SET IntervalStyle = 'postgres'; SET bytea_output = 'hex'; SET lock_timeout = '5s'; \
+             SET idle_in_transaction_session_timeout = '70s'",
+        )
+        .await
+        .map_err(failed)?;
+    let too_powerful: bool =
+        client.query_one(TOO_POWERFUL, &[]).await.map_err(failed)?.try_get(0).map_err(failed)?;
+    if too_powerful {
+        return Err(DbError::Connect(
+            "슈퍼유저나 서버 파일·프로그램 권한이 있는 계정은 쓸 수 없습니다. 읽기 전용 계정을 만드세요",
+        ));
+    }
+    Ok(Live { client, tls })
+}
+
+async fn read_only<T>(
+    client: &mut Client,
+    ctx: &OpContext,
+    work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let tx = client.build_transaction().read_only(true).start().await.map_err(failed)?;
+    // 이 프로그램이 죽어도 서버의 쿼리는 끝난다. 평소에는 `expired` 가 먼저 멈춘다.
+    let backstop = ctx.remaining().as_millis() + 1_000;
+    tx.batch_execute(&format!("SET LOCAL statement_timeout = {backstop}")).await.map_err(failed)?;
+    let value = work(&tx).await?;
+    tx.rollback().await.map_err(failed)?;
+    Ok(value)
+}
+
+fn failed(error: tokio_postgres::Error) -> DbError {
+    if let Some(db) = error.as_db_error() {
+        let code = db.code().code();
+        // 관리자가 끊었거나 서버가 내려갔다.
+        if code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "57P05" | "25P03")
+        {
+            return DbError::ConnectionLost;
+        }
+        // DETAIL 과 HINT 는 데이터 값을 담을 수 있어 버린다.
+        return DbError::Server { sqlstate: code.into(), message: db.message().into() };
+    }
+    let io = error.source().is_some_and(|s| s.is::<std::io::Error>());
+    if error.is_closed() || io { DbError::ConnectionLost } else { DbError::Internal }
+}
+
+fn kind(ty: &Type) -> ColumnType {
+    match *ty {
+        Type::BOOL => ColumnType::Bool,
+        Type::INT2 | Type::INT4 | Type::INT8 => ColumnType::Int8,
+        Type::TEXT | Type::VARCHAR | Type::NAME => ColumnType::Text,
+        _ => ColumnType::Other,
+    }
+}
+
+/// 이진 형식을 직접 읽을 수 있는 형식.
+fn native(ty: &Type) -> bool {
+    kind(ty) != ColumnType::Other
+        || matches!(*ty, Type::BPCHAR | Type::JSON | Type::UNKNOWN)
+        || matches!(ty.kind(), Kind::Enum(_))
+}
+
+struct Cell(Value);
+
+impl<'a> FromSql<'a> for Cell {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(match *ty {
+            Type::BOOL => Value::Bool(bool::from_sql(ty, raw)?),
+            Type::INT2 => Value::Int(i16::from_sql(ty, raw)?.into()),
+            Type::INT4 => Value::Int(i32::from_sql(ty, raw)?.into()),
+            Type::INT8 => Value::Int(i64::from_sql(ty, raw)?),
+            _ => Value::Text(std::str::from_utf8(raw)?.into()),
+        }))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        native(ty)
+    }
+}
+
+async fn catalog(tx: &Transaction<'_>, only: Option<&TableRef>) -> Result<Vec<TableInfo>, DbError> {
+    let (schema, name) = (only.map(|t| &t.schema), only.map(|t| &t.name));
+    let mut tables: Vec<TableInfo> = Vec::new();
+    for row in tx.query(CATALOG, &[&schema, &name]).await.map_err(failed)? {
+        let table = TableRef {
+            schema: row.try_get(0).map_err(failed)?,
+            name: row.try_get(1).map_err(failed)?,
+        };
+        let oid: u32 = row.try_get(3).map_err(failed)?;
+        let column = Column {
+            name: row.try_get(2).map_err(failed)?,
+            ty: Type::from_oid(oid).map_or(ColumnType::Other, |ty| kind(&ty)),
+            type_name: row.try_get(4).map_err(failed)?,
+            nullable: row.try_get(5).map_err(failed)?,
+        };
+        match tables.last_mut() {
+            Some(last) if last.table == table => last.columns.push(column),
+            _ => tables.push(TableInfo {
+                table,
+                columns: vec![column],
+                key: row.try_get(6).map_err(failed)?,
+            }),
+        }
+    }
+    Ok(tables)
+}
+
+type Rows = (Vec<Vec<Value>>, Option<pgdesk_core::Stop>);
+
+/// 서버가 형식에 맞는 값을 이진으로 주는 문장.
+async fn read_portal(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+    limits: Limits,
+) -> Result<Rows, DbError> {
+    let statement = tx.prepare(sql).await.map_err(failed)?;
+    let portal = tx.bind(&statement, params).await.map_err(failed)?;
+    let mut buffer = RowBuffer::new(limits);
+    loop {
+        let rows = tx.query_portal(&portal, BATCH).await.map_err(failed)?;
+        let last = rows.len() < BATCH as usize;
+        for row in rows {
+            let cells = (0..row.len())
+                .map(|i| {
+                    let cell: Option<Cell> = row.try_get(i).map_err(failed)?;
+                    Ok(cell.map_or(Value::Null, |c| c.0))
+                })
+                .collect::<Result<_, DbError>>()?;
+            if !buffer.push(cells) {
+                return Ok(buffer.finish());
+            }
+        }
+        if last {
+            return Ok(buffer.finish());
+        }
+    }
+}
+
+/// 그 밖의 형식이 섞인 조회. 커서에서 글자로 읽는다.
+async fn read_cursor(
+    tx: &Transaction<'_>,
+    sql: &str,
+    kinds: &[ColumnType],
+    limits: Limits,
+) -> Result<Rows, DbError> {
+    // `execute` 도 한 문장만 받으므로 뒤에 다른 문장을 붙일 수 없다.
+    let declare = format!("DECLARE pgdesk_cursor NO SCROLL CURSOR FOR {sql}");
+    tx.execute(&declare, &[]).await.map_err(failed)?;
+    let fetch = format!("FETCH FORWARD {BATCH} FROM pgdesk_cursor");
+    let mut buffer = RowBuffer::new(limits);
+    loop {
+        let mut count = 0;
+        for message in tx.simple_query(&fetch).await.map_err(failed)? {
+            let SimpleQueryMessage::Row(row) = message else { continue };
+            count += 1;
+            let cells = kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    let Some(text) = row.try_get(i).map_err(failed)? else {
+                        return Ok(Value::Null);
+                    };
+                    match kind {
+                        ColumnType::Bool => Ok(Value::Bool(text == "t")),
+                        ColumnType::Int8 => {
+                            text.parse().map(Value::Int).map_err(|_| DbError::Internal)
+                        }
+                        ColumnType::Text | ColumnType::Other => Ok(Value::Text(text.into())),
+                    }
+                })
+                .collect::<Result<_, DbError>>()?;
+            if !buffer.push(cells) {
+                return Ok(buffer.finish());
+            }
+        }
+        if count < BATCH {
+            return Ok(buffer.finish());
+        }
+    }
+}
+
+impl DataSource for PgSource {
+    fn tables(&mut self, ctx: &OpContext) -> Result<Vec<TableInfo>, DbError> {
+        self.run(ctx, async |tx| catalog(tx, None).await)
+    }
+
+    fn browse(&mut self, request: &BrowseRequest, ctx: &OpContext) -> Result<Page, DbError> {
+        self.run(ctx, async |tx| {
+            let info = catalog(tx, Some(&request.table)).await?.pop().ok_or_else(|| {
+                DbError::InvalidRequest("테이블이 없거나 읽을 권한이 없습니다".into())
+            })?;
+            let query = browse_sql(&info, request)?;
+            let params: Vec<&(dyn ToSql + Sync)> = query
+                .params
+                .iter()
+                .map(|value| match value {
+                    Value::Null => &None::<&str> as &(dyn ToSql + Sync),
+                    Value::Bool(b) => b,
+                    Value::Int(i) => i,
+                    Value::Text(s) => s,
+                })
+                .collect();
+            let (rows, stop) = read_portal(tx, &query.text, &params, request.limits).await?;
+            Ok(Page { key: info.key_positions(), columns: info.columns, rows, stop })
+        })
+    }
+
+    fn run_read_only(
+        &mut self,
+        sql: &str,
+        limits: Limits,
+        ctx: &OpContext,
+    ) -> Result<SqlOutcome, DbError> {
+        let invalid = |m: &str| Err(DbError::InvalidRequest(m.into()));
+        if sql.contains('\0') {
+            return invalid("SQL 에 쓸 수 없는 문자가 있습니다");
+        }
+        if sql.trim_start().get(..4).is_some_and(|word| word.eq_ignore_ascii_case("copy")) {
+            return invalid("COPY 는 지원하지 않습니다");
+        }
+        self.run(ctx, async |tx| {
+            // 확장 프로토콜은 한 문장만 받는다. 여기서는 실행하지 않고 형식만 알아낸다.
+            let statement = tx.prepare(sql).await.map_err(failed)?;
+            if !statement.params().is_empty() {
+                return invalid("$1 같은 파라미터는 쓸 수 없습니다. 값을 직접 적으세요");
+            }
+            let types: Vec<_> = statement.columns().iter().map(|c| c.type_().clone()).collect();
+            let columns = statement
+                .columns()
+                .iter()
+                .map(|c| Column {
+                    name: c.name().into(),
+                    ty: kind(c.type_()),
+                    type_name: c.type_().name().into(),
+                    nullable: true,
+                })
+                .collect();
+            let (rows, stop) = if types.iter().all(native) {
+                read_portal(tx, sql, &[], limits).await?
+            } else {
+                let kinds: Vec<_> = types.iter().map(kind).collect();
+                read_cursor(tx, sql, &kinds, limits).await?
+            };
+            Ok(SqlOutcome { columns, rows, stop })
+        })
+    }
+}

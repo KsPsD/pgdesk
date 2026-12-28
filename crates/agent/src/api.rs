@@ -103,26 +103,31 @@ pub fn parse_args<T: DeserializeOwned>(args: Json) -> Result<T, DbError> {
 }
 
 /// 성공과 실패가 같은 모양이라 에이전트는 `ok` 만 먼저 보면 된다.
-pub fn envelope(result: &Result<Json, DbError>) -> Json {
+pub fn envelope(source: Option<&str>, result: &Result<Json, DbError>) -> Json {
     match result {
-        Ok(data) => json!({ "ok": true, "source": "demo", "data": data }),
+        Ok(data) => json!({ "ok": true, "source": source, "data": data }),
         Err(error) => {
             let mut body = json!({ "code": error.code(), "message": error.to_string() });
             if let DbError::Server { sqlstate, .. } = error {
                 body["sqlstate"] = json!(sqlstate);
             }
-            json!({ "ok": false, "source": "demo", "error": body })
+            json!({ "ok": false, "source": source, "error": body })
         }
     }
 }
 
 pub struct Api {
+    source: String,
     client: Client,
 }
 
 impl Api {
-    pub fn new(client: Client) -> Self {
-        Self { client }
+    pub fn new(source: String, client: Client) -> Self {
+        Self { source, client }
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn close(&self) {
@@ -232,7 +237,10 @@ fn typed(ty: ColumnType, value: &Json) -> Result<Value, DbError> {
             n.as_i64().map(Value::Int).ok_or_else(|| invalid("정수 값이 필요합니다"))
         }
         // 큰 정수는 문자열로 내보내므로 문자열로도 받는다.
-        (ColumnType::Int8 | ColumnType::Text, Json::String(s)) => parse_value(ty, s),
+        (ColumnType::Int8 | ColumnType::Text | ColumnType::Other, Json::String(s)) => {
+            parse_value(ty, s)
+        }
+        (ColumnType::Other, Json::Number(n)) => Ok(Value::Text(n.to_string())),
         _ => Err(invalid("값이 컬럼 형식과 맞지 않습니다")),
     }
 }
@@ -269,7 +277,7 @@ fn value_json(value: &Value) -> Json {
 fn columns_json(columns: &[Column]) -> Vec<Json> {
     columns
         .iter()
-        .map(|c| json!({ "name": c.name, "type": c.ty.sql_name(), "nullable": c.nullable }))
+        .map(|c| json!({ "name": c.name, "type": c.type_name, "nullable": c.nullable }))
         .collect()
 }
 
@@ -306,7 +314,12 @@ mod tests {
 
     #[test]
     fn long_cells_are_clipped_on_a_char_boundary_and_reported() {
-        let columns = [Column { name: "t".into(), ty: ColumnType::Text, nullable: false }];
+        let columns = [Column {
+            name: "t".into(),
+            ty: ColumnType::Text,
+            type_name: "text".into(),
+            nullable: false,
+        }];
         let data = rows_json(&columns, &[vec![Value::Text("가나다".into())]], None, 4);
         assert_eq!(data["rows"], json!([["가"]]));
         assert_eq!(data["clipped_cells"], json!([{ "row": 0, "column": 0, "bytes": 9 }]));

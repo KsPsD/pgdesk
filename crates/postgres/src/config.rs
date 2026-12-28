@@ -1,0 +1,178 @@
+use pgdesk_core::DbError;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{ClientConfig, RootCertStore};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio_postgres::config::SslMode;
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tls {
+    /// 인증서와 호스트 이름을 모두 확인한다.
+    #[default]
+    Verify,
+    /// 이 컴퓨터 안의 연결에만 허용한다.
+    Disable,
+}
+
+/// 비밀번호를 적는 자리는 일부러 없다. 비밀번호를 출력하는 명령만 적는다.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connection {
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    pub dbname: String,
+    pub user: String,
+    #[serde(default)]
+    pub tls: Tls,
+    /// 시스템 인증서 대신 믿을 CA (PEM).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// 셸을 거치지 않고 실행한다.
+    #[serde(default)]
+    pub password_command: Option<Vec<String>>,
+}
+
+fn default_port() -> u16 {
+    5432
+}
+
+fn invalid(message: impl Into<String>) -> DbError {
+    DbError::InvalidRequest(message.into())
+}
+
+impl Connection {
+    /// `PGDESK_CONFIG` 또는 `~/.config/pgdesk/connections.json` 에서 읽는다.
+    pub fn load(name: &str) -> Result<Self, DbError> {
+        let path = std::env::var_os("PGDESK_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let home = std::env::var_os("HOME")?;
+                Some(PathBuf::from(home).join(".config/pgdesk/connections.json"))
+            })
+            .ok_or_else(|| invalid("HOME 이 없어 연결 설정을 찾지 못했습니다"))?;
+        let text = std::fs::read_to_string(path).map_err(|_| {
+            invalid("연결 설정 ~/.config/pgdesk/connections.json 을 읽지 못했습니다")
+        })?;
+        Self::parse(&text, name)
+    }
+
+    pub fn parse(text: &str, name: &str) -> Result<Self, DbError> {
+        // 원래 오류 문구는 설정 값을 담을 수 있어 줄 번호만 쓴다.
+        let mut all: BTreeMap<String, Self> = serde_json::from_str(text).map_err(|e| {
+            invalid(format!(
+                "연결 설정 {}번째 줄이 잘못됐습니다. 비밀번호는 적을 수 없고 password_command 를 씁니다",
+                e.line()
+            ))
+        })?;
+        let found = all.remove(name).ok_or_else(|| invalid("그 이름의 연결 설정이 없습니다"))?;
+        let local = found.host.starts_with('/')
+            || matches!(found.host.as_str(), "localhost" | "127.0.0.1" | "::1");
+        if found.tls == Tls::Disable && !local {
+            return Err(invalid("TLS 는 이 컴퓨터 안의 연결에서만 끌 수 있습니다"));
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn tls_connector(&self) -> Result<MakeRustlsConnect, DbError> {
+        const FAILED: DbError = DbError::Connect("TLS 인증서를 준비하지 못했습니다");
+        let mut roots = RootCertStore::empty();
+        if self.tls == Tls::Verify {
+            if let Some(path) = &self.ca_file {
+                for cert in CertificateDer::pem_file_iter(path).map_err(|_| FAILED)? {
+                    roots.add(cert.map_err(|_| FAILED)?).map_err(|_| FAILED)?;
+                }
+            } else {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            }
+            if roots.is_empty() {
+                return Err(FAILED);
+            }
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| FAILED)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(MakeRustlsConnect::new(config))
+    }
+
+    pub(crate) async fn driver_config(&self) -> Result<tokio_postgres::Config, DbError> {
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host(&self.host)
+            .port(self.port)
+            .dbname(&self.dbname)
+            .user(&self.user)
+            .application_name("pgdesk")
+            .ssl_mode(match self.tls {
+                Tls::Verify => SslMode::Require,
+                Tls::Disable => SslMode::Disable,
+            });
+        if let Some(command) = &self.password_command {
+            config.password(password(command).await?);
+        }
+        Ok(config)
+    }
+}
+
+async fn password(command: &[String]) -> Result<Vec<u8>, DbError> {
+    const FAILED: DbError = DbError::Connect("password_command 가 비밀번호를 주지 못했습니다");
+    let (program, args) = command.split_first().ok_or(FAILED)?;
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| FAILED)?;
+    let mut secret = output.stdout;
+    while secret.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+        secret.pop();
+    }
+    if output.status.success() && !secret.is_empty() { Ok(secret) } else { Err(FAILED) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(body: &str) -> Result<Connection, DbError> {
+        Connection::parse(&format!(r#"{{"x":{{{body}}}}}"#), "x")
+    }
+
+    #[test]
+    fn passwords_in_the_file_are_refused_without_echoing_them() {
+        let error =
+            parse(r#""host":"h","dbname":"d","user":"u","password":"hunter2""#).unwrap_err();
+        assert!(!error.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn tls_can_only_be_disabled_locally() {
+        let with =
+            |host| parse(&format!(r#""host":"{host}","dbname":"d","user":"u","tls":"disable""#));
+        assert!(with("127.0.0.1").is_ok());
+        assert!(with("/tmp").is_ok());
+        assert!(with("db.example.com").is_err());
+        let plain = parse(r#""host":"db.example.com","dbname":"d","user":"u""#).unwrap();
+        assert_eq!(plain.tls, Tls::Verify);
+    }
+
+    #[tokio::test]
+    async fn password_comes_from_a_command() {
+        let run = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(password(&run(&["printf", "a b\n"])).await.unwrap(), b"a b");
+        assert!(password(&run(&["false"])).await.is_err());
+        assert!(password(&run(&["/no/such/program"])).await.is_err());
+        assert!(password(&[]).await.is_err());
+    }
+}

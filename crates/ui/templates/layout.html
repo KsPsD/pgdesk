@@ -9,7 +9,7 @@
 </head>
 <body>
 <aside>
-  <header><a class="brand" href="/">pgdesk</a> <span class="tag">모의 데이터 · 읽기 전용</span></header>
+  <header><a class="brand" href="/">pgdesk</a> <span class="tag">{% if nav.demo %}모의 데이터{% else %}{{ nav.source }}{% endif %} · 읽기 전용</span></header>
   <a class="sql-link" href="/sql">SQL 실행</a>
   <input id="nav-search" type="search" placeholder="테이블 찾기" aria-label="테이블 찾기">
   <nav aria-label="테이블">

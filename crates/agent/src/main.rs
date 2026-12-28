@@ -1,7 +1,6 @@
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use pgdesk_agent::{Api, BrowseArgs, DescribeArgs, SqlArgs, TablesArgs, envelope, mcp};
-use pgdesk_core::fake::FakeSource;
 use pgdesk_core::{Client, DbError};
 use serde_json::Value as Json;
 use std::io::{Read, Write};
@@ -10,13 +9,16 @@ use std::sync::Arc;
 
 const MAX_SQL_BYTES: u64 = 1024 * 1024;
 
-/// 읽기 전용 PostgreSQL 탐색 도구. 지금은 모의 데이터만 읽는다.
+/// 읽기 전용 PostgreSQL 탐색 도구. --connection 이 없으면 모의 데이터를 읽는다.
 ///
 /// 결과는 표준 출력에 JSON 한 줄로 나온다.
-/// 종료 코드: 0 성공, 1 내부 오류, 2 잘못된 요청, 3 서버 오류, 4 시간 초과, 5 취소, 6 연결 끊김
+/// 종료 코드: 0 성공, 1 내부 오류, 2 잘못된 요청, 3 서버 오류, 4 시간 초과, 5 취소, 6 연결 실패나 끊김
 #[derive(Parser)]
 #[command(name = "pgdesk", version)]
 struct Cli {
+    /// ~/.config/pgdesk/connections.json 에 있는 연결 이름
+    #[arg(long, global = true)]
+    connection: Option<String>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -87,13 +89,13 @@ fn exit_code(error: &DbError) -> u8 {
         DbError::Server { .. } => 3,
         DbError::TimedOut => 4,
         DbError::Cancelled => 5,
-        DbError::ConnectionLost => 6,
+        DbError::ConnectionLost | DbError::Connect(_) => 6,
     }
 }
 
-fn print(result: &Result<Json, DbError>) -> ExitCode {
+fn print(source: Option<&str>, result: &Result<Json, DbError>) -> ExitCode {
     // 받는 쪽이 먼저 닫아도 패닉하지 않는다.
-    if writeln!(std::io::stdout(), "{}", envelope(result)).is_err() {
+    if writeln!(std::io::stdout(), "{}", envelope(source, result)).is_err() {
         return ExitCode::FAILURE;
     }
     result.as_ref().map_or_else(|e| ExitCode::from(exit_code(e)), |_| ExitCode::SUCCESS)
@@ -153,12 +155,19 @@ async fn main() -> ExitCode {
         }
         // clap 의 오류 문구는 받은 인자를 되풀이하므로 쓰지 않는다.
         Err(_) => {
-            return print(&Err(DbError::InvalidRequest(
-                "명령이나 인자가 맞지 않습니다. pgdesk help 를 보세요".into(),
-            )));
+            return print(
+                None,
+                &Err(DbError::InvalidRequest(
+                    "명령이나 인자가 맞지 않습니다. pgdesk help 를 보세요".into(),
+                )),
+            );
         }
     };
-    let api = Arc::new(Api::new(Client::new(FakeSource::default)));
+    let (source, open) = match pgdesk_postgres::open(cli.connection.as_deref()) {
+        Ok(opened) => opened,
+        Err(error) => return print(cli.connection.as_deref(), &Err(error)),
+    };
+    let api = Arc::new(Api::new(source, Client::new(open)));
     if matches!(cli.command, Cmd::Mcp) {
         let input = tokio::io::BufReader::new(tokio::io::stdin());
         let served = mcp::serve(api, input, tokio::io::stdout()).await;
@@ -174,5 +183,5 @@ async fn main() -> ExitCode {
             work.await
         }
     };
-    print(&result)
+    print(Some(api.source()), &result)
 }
