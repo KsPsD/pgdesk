@@ -2,7 +2,8 @@
 
 PostgreSQL 스키마와 데이터를 읽기 전용으로 살펴보는 개인 도구. `--connection` 이 없으면 모의 데이터를 읽는다.
 
-- `pgdesk-ui`: 로컬 브라우저 화면 (`cargo run -p pgdesk-ui`, 출력된 주소로 연다)
+- `pgdesk.app`: 더블클릭하면 브라우저로 열린다. 연결은 메뉴에서 고르고, 앱을 끝내면 서버도 끝난다. `./app/build.sh` 가 `~/Applications` 에 만든다
+- `pgdesk-ui`: 같은 화면을 터미널에서 켠다 (출력된 주소로 연다)
 - `pgdesk`: JSON 을 내는 CLI
 - `pgdesk mcp`: 표준 입출력 MCP 서버
 
@@ -36,6 +37,8 @@ echo 'select 1' | pgdesk sql
      }
    }
    ```
+
+   맥 앱에서 켜면 셸의 `PATH` 가 없으므로 Homebrew 명령은 전체 경로로 적는다.
 
    기본은 인증서까지 확인하는 TLS 다. 사설 CA 는 `"ca_file"`, 이 컴퓨터 안의 연결은 `"tls": "disable"` 을 쓴다.
 
