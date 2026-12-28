@@ -1,0 +1,21 @@
+[package]
+name = "pgdesk-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+askama = "0.12"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+form_urlencoded = "1"
+pgdesk-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "time"] }
+
+[lints]
+workspace = true

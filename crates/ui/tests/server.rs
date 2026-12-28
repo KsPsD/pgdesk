@@ -1,0 +1,150 @@
+//! 실제 TCP 로 서버를 시험한다.
+
+use pgdesk_core::fake::FakeSource;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+
+const TOKEN: &str = "test-token";
+
+async fn start() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = pgdesk_ui::app(FakeSource::default, port, TOKEN.into());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    port
+}
+
+async fn open(port: u16, head: &str, headers: &[String], body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "{head} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n{}\r\n\r\n{body}",
+        body.len(),
+        headers.join("\r\n")
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+async fn finish(mut stream: TcpStream) -> (u16, String) {
+    let mut text = String::new();
+    timeout(Duration::from_secs(5), stream.read_to_string(&mut text)).await.unwrap().unwrap();
+    (text[9..12].parse().unwrap(), text)
+}
+
+fn signed_in(port: u16) -> Vec<String> {
+    vec![
+        format!("Host: 127.0.0.1:{port}"),
+        format!("Origin: http://127.0.0.1:{port}"),
+        format!("Cookie: other=1; pgdesk_{port}={TOKEN}"),
+    ]
+}
+
+async fn get(port: u16, path: &str) -> (u16, String) {
+    finish(open(port, &format!("GET {path}"), &signed_in(port), "").await).await
+}
+
+async fn post(port: u16, path: &str, body: &str) -> (u16, String) {
+    finish(open(port, &format!("POST {path}"), &signed_in(port), body).await).await
+}
+
+fn run_body(sql: &str, op: &str) -> String {
+    format!("sql={sql}&op={op}&max_rows=100&timeout_s=60")
+}
+
+#[tokio::test]
+async fn token_becomes_a_cookie_and_everything_else_is_refused() {
+    let port = start().await;
+    let host = format!("Host: 127.0.0.1:{port}");
+    let ask = |head: String, headers: Vec<String>| async move {
+        finish(open(port, &head, &headers, "").await).await
+    };
+    let (code, text) = ask(format!("GET /?token={TOKEN}"), vec![host.clone()]).await;
+    assert_eq!(code, 303);
+    assert!(text.contains("HttpOnly; SameSite=Strict"));
+    assert_eq!(ask("GET /?token=wrong".into(), vec![host.clone()]).await.0, 401);
+    assert_eq!(ask("GET /app.js".into(), vec![host.clone()]).await.0, 401);
+
+    let cookie = signed_in(port)[2].clone();
+    let rebound = vec![format!("Host: evil.example:{port}"), cookie.clone()];
+    assert_eq!(ask("GET /".into(), rebound).await.0, 403);
+    let cross_site = vec![host.clone(), "Origin: http://evil.example".into(), cookie.clone()];
+    assert_eq!(ask("POST /sql/run".into(), cross_site).await.0, 403);
+    assert_eq!(ask("POST /sql/run".into(), vec![host, cookie]).await.0, 403);
+}
+
+#[tokio::test]
+async fn pages_are_not_cached_and_have_a_strict_policy() {
+    let (code, text) = get(start().await, "/").await;
+    assert_eq!(code, 200);
+    assert!(text.contains("cache-control: no-store"));
+    assert!(text.contains("default-src 'none'"));
+    assert!(text.contains("href=\"/t/demo/customers\""));
+}
+
+#[tokio::test]
+async fn browsing_follows_next_link_and_keeps_filters() {
+    let port = start().await;
+    let (_, first) = get(port, "/t/demo/customers?c=active&o=eq&v=true").await;
+    assert!(first.contains("고객-0199") && !first.contains("고객-0002"));
+    let link = first.split("rel=\"next\"").next().unwrap().rsplit("<a href=\"").next().unwrap();
+    let link = link.split('"').next().unwrap().replace("&amp;", "&").replace("&#38;", "&");
+    assert_eq!(link, "/t/demo/customers?c=active&o=eq&v=true&a=199");
+    let (code, second) = get(port, &link).await;
+    assert_eq!(code, 200);
+    assert!(second.contains("고객-0201") && !second.contains("고객-0199"));
+}
+
+#[tokio::test]
+async fn hostile_filter_is_escaped_and_kept_with_the_error() {
+    let port = start().await;
+    let evil = "%22%3E%3Cscript%3Ealert(1)%3C/script%3E";
+    let (code, text) = get(port, &format!("/t/demo/customers?c=id&o=eq&v={evil}")).await;
+    assert_eq!(code, 400);
+    assert!(text.contains("정수를 입력하세요"));
+    assert!(text.contains("alert(1)") && !text.contains("<script>alert"));
+    assert_eq!(get(port, "/t/demo/nope").await.0, 404);
+}
+
+#[tokio::test]
+async fn table_without_key_explains_why_there_is_no_next_page() {
+    let (_, text) = get(start().await, "/t/demo/events_without_key").await;
+    assert!(text.contains("30행") && !text.contains("rel=\"next\""));
+}
+
+#[tokio::test]
+async fn sql_results_and_errors_are_shown() {
+    let port = start().await;
+    let (_, big) = post(port, "/sql/run", &run_body("demo+big", "a")).await;
+    assert!(big.contains("100행") && big.contains("행 한도까지만"));
+    let (code, denied) = post(port, "/sql/run", &run_body("demo+write", "b")).await;
+    assert_eq!(code, 200);
+    assert!(denied.contains("25006"));
+    // 연결을 잃은 뒤 새로 실행하면 새 연결을 쓴다.
+    assert_eq!(post(port, "/sql/run", &run_body("demo+lost", "c")).await.0, 502);
+    assert_eq!(post(port, "/sql/run", &run_body("select+1", "d")).await.0, 200);
+}
+
+#[tokio::test]
+async fn cancel_button_stops_sql_while_browsing_still_works() {
+    let port = start().await;
+    let slow = open(port, "POST /sql/run", &signed_in(port), &run_body("demo+slow", "x")).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(get(port, "/t/demo/customers").await.0, 200);
+    assert_eq!(post(port, "/sql/cancel", "op=x").await.0, 202);
+    assert!(finish(slow).await.1.contains("취소했습니다"));
+    assert_eq!(post(port, "/sql/cancel", "op=x").await.0, 404);
+}
+
+#[tokio::test]
+async fn closing_the_browser_cancels_sql() {
+    let port = start().await;
+    let slow = open(port, "POST /sql/run", &signed_in(port), &run_body("demo+slow", "x")).await;
+    sleep(Duration::from_millis(100)).await;
+    drop(slow);
+    let started = Instant::now();
+    assert_eq!(post(port, "/sql/run", &run_body("select+1", "y")).await.0, 200);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

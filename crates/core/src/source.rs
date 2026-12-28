@@ -2,7 +2,7 @@ use crate::{BrowseRequest, Page, SqlOutcome, TableInfo};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -13,6 +13,9 @@ pub struct Limits {
 impl Limits {
     pub const HARD_MAX_ROWS: usize = 1_000;
     pub const HARD_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    /// 한 요청이 쓸 수 있는 가장 긴 실행 시간.
+    pub const HARD_MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
     pub fn validate(self) -> Result<(), DbError> {
         if (1..=Self::HARD_MAX_ROWS).contains(&self.max_rows)

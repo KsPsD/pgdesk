@@ -91,7 +91,7 @@ fn exact_page_is_not_reported_as_truncated() {
 #[test]
 fn filters_follow_sql_null_rules() {
     let (session, rx) = start(FakeSource::default());
-    let mut count = |id, op, value| {
+    let count = |id, op, value| {
         let mut request = browse("customers", Limits { max_rows: 1_000, ..LIMITS });
         request.filters =
             vec![filter("id", FilterOp::Lt, Some(Value::Int(101))), filter("city", op, value)];
@@ -216,12 +216,7 @@ impl DataSource for PanicSource {
     fn browse(&mut self, _: &BrowseRequest, _: &OpContext) -> Result<Page, DbError> {
         unreachable!()
     }
-    fn run_read_only(
-        &mut self,
-        _: &str,
-        _: Limits,
-        _: &OpContext,
-    ) -> Result<SqlOutcome, DbError> {
+    fn run_read_only(&mut self, _: &str, _: Limits, _: &OpContext) -> Result<SqlOutcome, DbError> {
         unreachable!()
     }
 }

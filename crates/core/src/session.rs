@@ -77,10 +77,7 @@ impl Session {
     /// `id` 는 이 세션에서 한 번만 써야 한다. 제한 시간은 실행을 시작할 때부터 잰다.
     pub fn submit(&self, id: RequestId, command: Command, timeout: Duration) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, Arc::clone(&cancel));
+        self.active.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Arc::clone(&cancel));
         // 작업 스레드는 `jobs` 가 살아 있는 동안 끝나지 않으므로 실패하지 않는다.
         let _ = self.jobs.send(Job { id, command, timeout, cancel });
     }
@@ -95,13 +92,17 @@ impl Session {
             None => false,
         }
     }
+
+    pub fn cancel_all(&self) {
+        for flag in self.active.lock().unwrap_or_else(PoisonError::into_inner).values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        for flag in self.active.lock().unwrap_or_else(PoisonError::into_inner).values() {
-            flag.store(true, Ordering::SeqCst);
-        }
+        self.cancel_all();
     }
 }
 

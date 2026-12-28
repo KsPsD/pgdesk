@@ -55,7 +55,9 @@ impl Default for FakeSource {
             })
             .collect();
         let events = (1..=30)
-            .map(|i| vec![Value::Text(format!("event-{}", i % 5)), Value::Text("모의\n기록".into())])
+            .map(|i| {
+                vec![Value::Text(format!("event-{}", i % 5)), Value::Text("모의\n기록".into())]
+            })
             .collect();
         Self {
             tables: vec![

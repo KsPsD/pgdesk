@@ -1,0 +1,7 @@
+{% extends "layout.html" %}
+{% block main %}
+{% match error %}
+{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>
+{% when None %}<p class="hint">왼쪽에서 테이블을 고르세요.</p>
+{% endmatch %}
+{% endblock %}

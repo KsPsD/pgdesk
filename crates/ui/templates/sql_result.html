@@ -1,0 +1,5 @@
+{% match error %}{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
+{% match grid %}{% when Some with (grid) %}
+<div class="bar"><span>{{ grid.rows.len() }}행</span>{% match grid.stop %}{% when Some with (note) %}<span class="warn">{{ note }}</span>{% when None %}{% endmatch %}</div>
+{% include "grid.html" %}
+{% when None %}{% endmatch %}

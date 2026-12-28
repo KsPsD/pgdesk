@@ -51,10 +51,7 @@ impl TableInfo {
     }
 
     pub fn key_positions(&self) -> Vec<usize> {
-        self.key
-            .iter()
-            .filter_map(|k| self.columns.iter().position(|c| &c.name == k))
-            .collect()
+        self.key.iter().filter_map(|k| self.columns.iter().position(|c| &c.name == k)).collect()
     }
 }
 

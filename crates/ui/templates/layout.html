@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}pgdesk{% endblock %}</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<aside>
+  <header><a class="brand" href="/">pgdesk</a> <span class="tag">모의 데이터 · 읽기 전용</span></header>
+  <a class="sql-link" href="/sql">SQL 실행</a>
+  <input id="nav-search" type="search" placeholder="테이블 찾기" aria-label="테이블 찾기">
+  <nav aria-label="테이블">
+  {% for (group, tables) in nav.schemas %}
+    <h2>{{ group }}</h2>
+    <ul>
+    {% for t in tables %}<li><a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.name }}</a></li>
+    {% endfor %}
+    </ul>
+  {% endfor %}
+  </nav>
+</aside>
+<main>{% block main %}{% endblock %}</main>
+</body>
+</html>

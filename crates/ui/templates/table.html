@@ -1,0 +1,42 @@
+{% extends "layout.html" %}
+{% block title %}{{ schema }}.{{ name }} · pgdesk{% endblock %}
+{% block main %}
+<h1><span>{{ schema }}.</span>{{ name }}</h1>
+<form id="filters" method="get" action="{{ path }}">
+  <div id="filter-rows">
+  {% for f in filters %}
+    <div class="filter">
+      <select name="c" aria-label="컬럼">{% for c in columns %}<option value="{{ c }}"{% if f.is_column(c) %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
+      <select name="o" aria-label="조건">{% for (op, label) in ops %}<option value="{{ op }}"{% if f.is_op(op) %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+      <input name="v" aria-label="값" value="{{ f.value }}" autocomplete="off">
+      <button type="button" class="remove" aria-label="필터 지우기">×</button>
+    </div>
+  {% endfor %}
+  </div>
+  <template id="filter-template">
+    <div class="filter">
+      <select name="c" aria-label="컬럼">{% for c in columns %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select>
+      <select name="o" aria-label="조건">{% for (op, label) in ops %}<option value="{{ op }}">{{ label }}</option>{% endfor %}</select>
+      <input name="v" aria-label="값" autocomplete="off">
+      <button type="button" class="remove" aria-label="필터 지우기">×</button>
+    </div>
+  </template>
+  <button type="button" id="add-filter">필터 추가</button>
+  <button class="primary">적용</button>
+</form>
+{% match error %}{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
+{% match grid %}{% when Some with (grid) %}
+<div class="bar">
+  <span>{{ grid.rows.len() }}행</span>
+  {% match first %}{% when Some with (href) %}<a href="{{ href }}">처음으로</a>{% when None %}{% endmatch %}
+  {% match next %}{% when Some with (href) %}<a href="{{ href }}" rel="next">다음</a>{% when None %}{% endmatch %}
+  {% if !has_key && grid.stop.is_some() %}<span class="warn">키가 없는 테이블이라 앞부분만 볼 수 있습니다. 필터로 좁히세요.</span>{% endif %}
+</div>
+{% include "grid.html" %}
+{% when None %}{% endmatch %}
+{% if !sql.is_empty() %}
+<details><summary>이 조회의 SQL</summary><pre>{{ sql }}</pre>
+{% if !params.is_empty() %}<ol>{% for p in params %}<li><code>{{ p }}</code></li>{% endfor %}</ol>{% endif %}
+</details>
+{% endif %}
+{% endblock %}
