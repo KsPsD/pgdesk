@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/ui", "crates/agent"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
