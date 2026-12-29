@@ -1,6 +1,6 @@
 //! 이 컴퓨터에서만 열리는 서버. 터미널 명령과 앱이 같이 쓴다.
 
-use crate::{Database, History, Sources, app, new_token};
+use crate::{Database, Sources, app, new_token};
 use axum::Router;
 use pgdesk_core::Client;
 use pgdesk_postgres::Connection;
@@ -41,10 +41,7 @@ pub async fn bind(
             }
             Ok(Database { browse: Client::new(open.clone()), sql: Client::new(open), production })
         }),
-        history: History::open(
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".config/pgdesk/sql-history.json")),
-        ),
+        folder: std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/pgdesk")),
     };
     Ok(Server { url, listener, router: app(sources, name, port, token)? })
 }

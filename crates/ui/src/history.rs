@@ -1,10 +1,36 @@
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const KEEP: usize = 200;
+
+/// 못 읽으면 처음부터 시작한다.
+pub fn read_private<T: DeserializeOwned + Default>(path: Option<&Path>) -> T {
+    path.and_then(|p| fs::read(p).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// 못 남겨도 조회는 막지 않는다. 고객 정보가 있을 수 있어 본인만 읽게 한다.
+pub fn write_private(path: Option<&Path>, value: &impl Serialize) {
+    let Some(path) = path else { return };
+    let Ok(bytes) = serde_json::to_vec(value) else { return };
+    let next = path.with_extension("tmp");
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&next)
+        .and_then(|mut file| file.write_all(&bytes));
+    if written.is_ok() {
+        let _ = fs::rename(&next, path);
+    }
+}
 
 /// 실행한 SQL. 연결 이름과 함께 최근 것부터 둔다. 결과는 남기지 않는다.
 pub struct History {
@@ -15,11 +41,7 @@ pub struct History {
 impl History {
     /// `path` 가 없으면 메모리에만 둔다.
     pub fn open(path: Option<PathBuf>) -> Self {
-        let items = path
-            .as_ref()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let items = read_private(path.as_deref());
         Self { path, items: Mutex::new(items) }
     }
 
@@ -46,21 +68,8 @@ impl History {
         self.save(&items);
     }
 
-    /// 기록을 못 남겨도 조회는 막지 않는다. SQL 에 고객 정보가 있을 수 있어 본인만 읽게 한다.
     fn save(&self, items: &[(String, String)]) {
-        let Some(path) = &self.path else { return };
-        let Ok(bytes) = serde_json::to_vec(items) else { return };
-        let next = path.with_extension("tmp");
-        let written = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&next)
-            .and_then(|mut file| file.write_all(&bytes));
-        if written.is_ok() {
-            let _ = fs::rename(&next, path);
-        }
+        write_private(self.path.as_deref(), &items);
     }
 }
 

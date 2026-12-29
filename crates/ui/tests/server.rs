@@ -2,7 +2,7 @@
 
 use pgdesk_core::fake::FakeSource;
 use pgdesk_core::{Client, DbError};
-use pgdesk_ui::{Database, History, Sources};
+use pgdesk_ui::{Database, Sources};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,7 +23,7 @@ async fn start() -> u16 {
             }),
             _ => Err(DbError::InvalidRequest("그 이름의 연결 설정이 없습니다".into())),
         }),
-        history: History::open(None),
+        folder: None,
     };
     let app = pgdesk_ui::app(sources, "demo".into(), port, TOKEN.into()).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });

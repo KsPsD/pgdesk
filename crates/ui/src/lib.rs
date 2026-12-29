@@ -17,10 +17,11 @@ use pgdesk_core::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-pub use history::History;
+use history::History;
 pub use local::{Error, Server, bind};
 pub use security::new_token;
 use view::{FilterRow, Grid, HomePage, Nav, SqlPage, SqlResult, TablePage};
@@ -46,7 +47,8 @@ pub struct Sources {
     /// 이름과 프로덕션 여부.
     pub names: Box<dyn Fn() -> Vec<(String, bool)> + Send + Sync>,
     pub open: Box<Open>,
-    pub history: History,
+    /// 기록과 화면 설정을 두는 폴더. 없으면 메모리에만 둔다.
+    pub folder: Option<PathBuf>,
 }
 
 struct Current {
@@ -59,6 +61,7 @@ type Catalog = Arc<Vec<TableInfo>>;
 
 pub(crate) struct App {
     sources: Sources,
+    history: History,
     current: Mutex<Arc<Current>>,
     running: Mutex<HashMap<String, CancelHandle>>,
     /// 경로와 조회 조건. 주소에는 번호만 넣어 필터 값이 브라우저 기록에 남지 않게 한다.
@@ -101,7 +104,10 @@ type Shared = State<Arc<App>>;
 
 pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<Router, DbError> {
     let db = (sources.open)(&name)?;
+    let file = |name: &str| sources.folder.as_ref().map(|folder| folder.join(name));
+    let history = History::open(file("sql-history.json"));
     let state = Arc::new(App {
+        history,
         sources,
         current: Mutex::new(Arc::new(Current { name, db, catalog: Mutex::default() })),
         running: Mutex::default(),
@@ -210,7 +216,7 @@ async fn home(State(app): Shared) -> Response {
 async fn sql_page(State(app): Shared) -> Response {
     let current = app.current();
     let tables = catalog(&current, false).await.unwrap_or_default();
-    let history = app.sources.history.of(&current.name);
+    let history = app.history.of(&current.name);
     page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history })
 }
 
@@ -375,7 +381,7 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
         if running.contains_key(&form.op) {
             return Err(DbError::InvalidRequest("이미 실행 중인 요청입니다".into()));
         }
-        app.sources.history.add(&current.name, &form.sql);
+        app.history.add(&current.name, &form.sql);
         let text = if form.explain { format!("EXPLAIN {}", form.sql) } else { form.sql };
         let command = Command::Sql { text, limits };
         let pending = current.db.sql.start(command, Duration::from_secs(form.timeout_s))?;
@@ -396,7 +402,7 @@ async fn run_sql(State(app): Shared, Form(form): Form<RunForm>) -> Response {
 }
 
 async fn clear_history(State(app): Shared) -> StatusCode {
-    app.sources.history.clear(&app.current().name);
+    app.history.clear(&app.current().name);
     StatusCode::NO_CONTENT
 }
 
