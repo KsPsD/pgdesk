@@ -12,7 +12,7 @@ pub(crate) struct Ssh(Child);
 
 pub(crate) type Stream = Join<ChildStdout, ChildStdin>;
 
-const FAILED: DbError =
+pub(crate) const FAILED: DbError =
     DbError::Connect("SSH 로 서버에 닿지 못했습니다. SSH 접속과 그쪽의 DB 포트를 확인하세요");
 
 pub(crate) fn open(destination: &str, to: &Connection) -> Result<(Ssh, Stream), DbError> {

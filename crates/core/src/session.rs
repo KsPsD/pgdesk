@@ -75,6 +75,7 @@ impl Session {
     }
 
     /// `id` 는 이 세션에서 한 번만 써야 한다. 제한 시간은 실행을 시작할 때부터 잰다.
+    /// SSH 로 새로 접속해야 하면 그 시간은 따로 준다.
     pub fn submit(&self, id: RequestId, command: Command, timeout: Duration) {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Arc::clone(&cancel));

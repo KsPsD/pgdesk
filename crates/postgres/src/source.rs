@@ -6,7 +6,7 @@ use pgdesk_core::{
 };
 use std::error::Error as _;
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -84,6 +84,12 @@ SELECT EXISTS (
 const PRODUCTION_TIMEOUT: Duration = Duration::from_secs(30);
 const PRODUCTION_ROWS: usize = 500;
 
+/// SSH 너머의 터널은 쉬다가 끊기고, 첫 접속에 깨진 뒤 10초쯤 지나 다시 뜬다. 그동안 다시 시도한다.
+const TUNNEL_WAIT: Duration = Duration::from_secs(20);
+const TUNNEL_RETRY: Duration = Duration::from_secs(1);
+/// 쉬던 연결이 답하기를 기다리는 시간. 넘기면 새로 접속한다.
+const PING: Duration = Duration::from_secs(3);
+
 struct Live {
     client: Client,
     tls: MakeRustlsConnect,
@@ -124,13 +130,16 @@ impl PgSource {
         }
         let runtime = self.runtime.as_ref().ok_or(DbError::Internal)?;
         runtime.block_on(async {
-            let mut live = match self.live.take() {
-                Some(live) if !live.client.is_closed() => live,
-                _ => tokio::select! {
-                    live = connect(&self.connection) => live?,
-                    stopped = expired(ctx) => return Err(stopped),
-                },
+            // SSH 접속을 기다린 시간은 실행 시간에서 빼지 않는다.
+            let ssh = self.connection.ssh.is_some();
+            let started = Instant::now();
+            let connecting = ctx.extended(if ssh { TUNNEL_WAIT } else { Duration::ZERO });
+            let kept = self.live.take();
+            let mut live = tokio::select! {
+                live = ready(&self.connection, kept) => live?,
+                stopped = expired(&connecting) => return Err(stopped),
             };
+            let ctx = &ctx.extended(if ssh { started.elapsed() } else { Duration::ZERO });
             let cancel = live.client.cancel_token();
             let (result, clean) = {
                 let mut task = pin!(read_only(&mut live.client, ctx, work));
@@ -198,6 +207,27 @@ async fn stop(
     }
 }
 
+/// 살아 있는 연결. 요청을 보내기 전이라 다시 시도해도 두 번 실행되는 것은 없다.
+/// SSH 가 왜 실패했는지는 알 수 없어 모두 다시 시도한다. DB 인증과 인증서 오류는 바로 알린다.
+async fn ready(connection: &Connection, kept: Option<Live>) -> Result<Live, DbError> {
+    // 쉬는 동안 끊긴 연결은 말을 걸어 봐야 드러난다.
+    if let Some(live) = kept
+        && matches!(timeout(PING, live.client.check_connection()).await, Ok(Ok(())))
+    {
+        return Ok(live);
+    }
+    let started = Instant::now();
+    loop {
+        let result = connect(connection).await;
+        let waiting =
+            matches!(&result, Err(error) if *error == ssh::FAILED || *error == TUNNEL_DOWN);
+        if !waiting || started.elapsed() + TUNNEL_RETRY > TUNNEL_WAIT {
+            return result;
+        }
+        sleep(TUNNEL_RETRY).await;
+    }
+}
+
 async fn connect(connection: &Connection) -> Result<Live, DbError> {
     let tls = connection.tls_connector()?;
     let config = connection.driver_config().await?;
@@ -216,7 +246,12 @@ async fn connect(connection: &Connection) -> Result<Live, DbError> {
                     (client, Some(ssh))
                 }
                 Err(e) if e.code().is_none() => {
-                    return Err(ssh.failure().await.unwrap_or_else(|| refused(e)));
+                    let hung_up = hung_up(&e);
+                    return Err(match ssh.failure().await {
+                        Some(error) => error,
+                        None if hung_up => TUNNEL_DOWN,
+                        None => refused(e),
+                    });
                 }
                 Err(e) => return Err(refused(e)),
             }
@@ -247,6 +282,20 @@ async fn connect(connection: &Connection) -> Result<Live, DbError> {
         }
     }
     Ok(Live { client, tls, _ssh: ssh })
+}
+
+const TUNNEL_DOWN: DbError = DbError::Connect(
+    "SSH 너머의 DB 가 답 없이 연결을 끊었습니다. 터널을 쓴다면 켜져 있는지 확인하세요",
+);
+
+/// 상대가 답 없이 끊었다. 인증서 오류는 여기에 들지 않는다.
+fn hung_up(error: &tokio_postgres::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    error.is_closed()
+        || error
+            .source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| matches!(io.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))
 }
 
 /// 원래 문구에는 사용자나 호스트 이름이 들어 있다.

@@ -302,6 +302,28 @@ async fn unsafe_or_broken_connections_are_refused_without_leaking() {
 
 #[tokio::test]
 #[ignore = "실제 서버가 필요하다"]
+async fn waits_for_a_tunnel_that_is_coming_back() {
+    let mut waking = over_ssh("reader-pw");
+    waking.ssh = Some("waking".into());
+    let started = Instant::now();
+    assert!(sql(&client_for(waking), "SELECT 1").await.is_ok());
+    assert!(started.elapsed() > TIMEOUT, "제한 시간보다 오래 기다렸어야 한다");
+}
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
+async fn connection_lost_while_idle_is_replaced_before_the_next_request() {
+    for client in [client(), client_for(over_ssh("reader-pw"))] {
+        let pid = sql(&client, "SELECT pg_backend_pid()").await.unwrap().rows[0][0].clone();
+        let Value::Int(pid) = pid else { panic!("{pid:?}") };
+        let other = self::client();
+        sql(&other, &format!("SELECT pg_terminate_backend({pid})")).await.unwrap();
+        assert!(sql(&client, "SELECT 1").await.is_ok());
+    }
+}
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
 async fn dropped_connection_is_reported_once_then_replaced() {
     let client = client();
     let killed = sql(&client, "SELECT pg_terminate_backend(pg_backend_pid())").await;

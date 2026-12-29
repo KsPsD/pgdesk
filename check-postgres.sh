@@ -42,6 +42,7 @@ cat >"$PGDESK_CONFIG" <<J
   "ca_file": "$work/ca.crt", "password_command": ["printf", "reader-pw"]}}
 J
 # ssh 자리에 두는 시험용 명령. `-W 주소:포트` 만 잇고 `down` 은 실패한다.
+# `waking` 은 되살아나는 터널처럼 한 번 답 없이 끊고 11초 동안 거절한 뒤 이어진다.
 mkdir "$work/bin"
 cat >"$work/bin/ssh" <<'S'
 #!/bin/sh
@@ -49,7 +50,12 @@ while [ "$1" != -- ]; do
   [ "$1" != -W ] || to=$2
   shift
 done
-[ "$2" = box ] || exit 255
+if [ "$2" = waking ]; then
+  [ -e "$0.woken" ] || { date +%s >"$0.woken"; exit 0; }
+  [ $(($(date +%s) - $(cat "$0.woken"))) -ge 11 ] || exit 255
+elif [ "$2" != box ]; then
+  exit 255
+fi
 # 실제 SSH 처럼 보낸 것이 늦게 닿는다. 그 전에 이 프로세스를 죽이면 사라진다.
 exec python3 -c '
 import os, socket, sys, threading, time

@@ -84,6 +84,11 @@ pub struct OpContext {
 }
 
 impl OpContext {
+    /// 취소는 그대로 따르고 마감만 미룬 것. 실행 전 접속을 기다린 시간을 돌려줄 때 쓴다.
+    pub fn extended(&self, by: Duration) -> Self {
+        Self { cancel: self.cancel.clone(), deadline: self.deadline + by }
+    }
+
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
