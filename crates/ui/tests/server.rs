@@ -213,3 +213,25 @@ async fn production_is_marked_and_history_belongs_to_each_source() {
     assert_eq!(post(port, "/sql/history/clear", "").await.0, 204);
     assert!(!get(port, "/sql").await.1.contains("class=\"past\""));
 }
+
+#[tokio::test]
+async fn saved_queries_are_listed_escaped_and_belong_to_each_source() {
+    let port = start().await;
+    let save = |body: &'static str| post(port, "/sql/saved", body);
+    let (code, list) = save("source=demo&name=%3Cb%3E&sql=select+0").await;
+    assert_eq!(code, 200);
+    assert!(list.contains("data-name=\"&lt;b&gt;\"") && !list.contains("<b>"));
+    let (_, list) = save("source=demo&name=%3Cb%3E&sql=select+1").await;
+    assert!(list.contains("<code>select 1</code>") && !list.contains("select 0"));
+    assert_eq!(save("source=demo&name=+&sql=select+1").await.0, 400);
+    assert_eq!(save("source=demo&name=a&sql=").await.0, 400);
+    assert_eq!(save("source=other&name=a&sql=select+1").await.0, 400);
+    assert_eq!(post(port, "/sql/saved/delete", "source=other&name=%3Cb%3E").await.0, 400);
+    assert!(get(port, "/sql").await.1.contains("<code>select 1</code>"));
+
+    assert_eq!(post(port, "/source", "source=other").await.0, 204);
+    assert!(!get(port, "/sql").await.1.contains("<code>select 1</code></button>"));
+    assert_eq!(post(port, "/source", "source=demo").await.0, 204);
+    let (code, list) = post(port, "/sql/saved/delete", "source=demo&name=%3Cb%3E").await;
+    assert!(code == 200 && !list.contains("data-name"));
+}

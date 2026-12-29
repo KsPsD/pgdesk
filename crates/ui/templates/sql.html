@@ -13,8 +13,10 @@
     <label>제한 시간 <select name="timeout_s"><option value="10">10초</option><option value="30">30초</option>{% if !nav.production %}<option value="60">60초</option>{% endif %}</select></label>
     <span id="sql-status" role="status"></span>
   </div>
+  <div class="bar"><input id="save-name" placeholder="쿼리 이름" aria-label="쿼리 이름" maxlength="80" autocomplete="off"><button type="button" id="save">저장</button></div>
 </form>
 <p class="hint">한 문장씩 읽기 전용으로 실행합니다.{% if nav.demo %} 모의 데이터에서는 <code>select 1</code>, <code>demo big</code>, <code>demo slow</code>, <code>demo error</code>, <code>demo write</code>, <code>demo lost</code> 만 됩니다.{% endif %}</p>
+<section id="saved" aria-label="저장한 쿼리">{% include "saved.html" %}</section>
 {% if !history.is_empty() %}
 <details id="history"><summary>실행 기록 {{ history.len() }}개</summary>
   <ul>{% for h in history %}<li><button type="button" class="past">{{ h }}</button></li>{% endfor %}</ul>

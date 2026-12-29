@@ -2,6 +2,7 @@
 
 mod history;
 mod local;
+mod saved;
 mod security;
 mod view;
 
@@ -23,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use history::History;
 pub use local::{Error, Server, bind};
+use saved::Saved;
 pub use security::new_token;
-use view::{FilterRow, Grid, HomePage, Nav, SqlPage, SqlResult, TablePage};
+use view::{FilterRow, Grid, HomePage, Nav, SavedList, SqlPage, SqlResult, TablePage};
 
 const BROWSE_LIMITS: Limits = Limits { max_rows: 100, max_bytes: 1024 * 1024 };
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,6 +64,7 @@ type Catalog = Arc<Vec<TableInfo>>;
 pub(crate) struct App {
     sources: Sources,
     history: History,
+    saved: Saved,
     current: Mutex<Arc<Current>>,
     running: Mutex<HashMap<String, CancelHandle>>,
     /// 경로와 조회 조건. 주소에는 번호만 넣어 필터 값이 브라우저 기록에 남지 않게 한다.
@@ -74,6 +77,18 @@ impl App {
     /// 요청 하나는 처음 받은 원본을 끝까지 쓴다.
     fn current(&self) -> Arc<Current> {
         Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// 화면에 보이던 원본. 다른 탭에서 바꿨으면 오류다.
+    fn shown(&self, source: &str) -> Result<Arc<Current>, DbError> {
+        let current = self.current();
+        if source == current.name {
+            Ok(current)
+        } else {
+            Err(DbError::InvalidRequest(
+                "다른 탭에서 연결을 바꿨습니다. 새로고침한 뒤 실행하세요".into(),
+            ))
+        }
     }
 
     fn nav(&self, current: &Current, tables: &[TableInfo], table: Option<&TableRef>) -> Nav {
@@ -106,8 +121,10 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
     let db = (sources.open)(&name)?;
     let file = |name: &str| sources.folder.as_ref().map(|folder| folder.join(name));
     let history = History::open(file("sql-history.json"));
+    let saved = Saved::open(file("saved-queries.json"));
     let state = Arc::new(App {
         history,
+        saved,
         sources,
         current: Mutex::new(Arc::new(Current { name, db, catalog: Mutex::default() })),
         running: Mutex::default(),
@@ -124,6 +141,9 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
         .route("/sql/run", post(run_sql))
         .route("/sql/cancel", post(cancel_sql))
         .route("/sql/history/clear", post(clear_history))
+        .route("/sql/saved", post(save_query))
+        .route("/sql/saved/delete", post(delete_query))
+        .route("/tools.js", get(|| asset("text/javascript", include_str!("../assets/tools.js"))))
         .route("/style.css", get(|| asset("text/css", include_str!("../assets/style.css"))))
         .route("/app.js", get(|| asset("text/javascript", include_str!("../assets/app.js"))))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), security::guard))
@@ -217,7 +237,8 @@ async fn sql_page(State(app): Shared) -> Response {
     let current = app.current();
     let tables = catalog(&current, false).await.unwrap_or_default();
     let history = app.history.of(&current.name);
-    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history })
+    let saved = app.saved.of(&current.name);
+    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history, saved })
 }
 
 /// `c`, `o`, `v` 가 필터 한 줄, `a` 가 이어 읽을 키 하나다. 모두 되풀이될 수 있다.
@@ -369,12 +390,7 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
     if form.op.is_empty() || form.op.len() > 64 {
         return Err(DbError::InvalidRequest("실행 이름이 올바르지 않습니다".into()));
     }
-    let current = app.current();
-    if form.source != current.name {
-        return Err(DbError::InvalidRequest(
-            "다른 탭에서 연결을 바꿨습니다. 새로고침한 뒤 실행하세요".into(),
-        ));
-    }
+    let current = app.shown(&form.source)?;
     let limits = Limits { max_rows: form.max_rows, max_bytes: SQL_MAX_BYTES };
     let (pending, _registered) = {
         let mut running = app.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -399,6 +415,33 @@ async fn run_sql(State(app): Shared, Form(form): Form<RunForm>) -> Response {
         Ok(grid) => page(StatusCode::OK, &SqlResult { grid: Some(grid), error: None }),
         Err(e) => page(status(&e), &SqlResult { grid: None, error: Some(e.to_string()) }),
     }
+}
+
+#[derive(Deserialize)]
+struct SaveForm {
+    source: String,
+    name: String,
+    /// 지울 때는 없다.
+    #[serde(default)]
+    sql: String,
+}
+
+fn saved_list(app: &App, source: &str, result: Result<(), DbError>) -> Response {
+    match result {
+        Ok(()) => page(StatusCode::OK, &SavedList { saved: app.saved.of(source) }),
+        Err(e) => (status(&e), e.to_string()).into_response(),
+    }
+}
+
+async fn save_query(State(app): Shared, Form(form): Form<SaveForm>) -> Response {
+    let saved =
+        app.shown(&form.source).and_then(|c| app.saved.save(&c.name, &form.name, &form.sql));
+    saved_list(&app, &form.source, saved)
+}
+
+async fn delete_query(State(app): Shared, Form(form): Form<SaveForm>) -> Response {
+    let deleted = app.shown(&form.source).map(|c| app.saved.delete(&c.name, &form.name));
+    saved_list(&app, &form.source, deleted)
 }
 
 async fn clear_history(State(app): Shared) -> StatusCode {

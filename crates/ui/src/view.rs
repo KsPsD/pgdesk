@@ -218,6 +218,14 @@ impl TablePage {
 pub struct SqlPage {
     pub nav: Nav,
     pub history: Vec<String>,
+    /// 이름과 SQL.
+    pub saved: Vec<(String, String)>,
+}
+
+#[derive(Template)]
+#[template(path = "saved.html")]
+pub struct SavedList {
+    pub saved: Vec<(String, String)>,
 }
 
 #[derive(Template)]
