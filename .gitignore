@@ -2,3 +2,4 @@
 .DS_Store
 *.audit.jsonl
 .env*
+/app/gen

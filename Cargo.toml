@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/postgres", "crates/ui", "crates/agent"]
+members = ["crates/core", "crates/postgres", "crates/ui", "crates/agent", "app"]
+# Tauri 는 앱을 만들 때만 빌드한다.
+default-members = ["crates/core", "crates/postgres", "crates/ui", "crates/agent"]
 
 [workspace.package]
 version = "0.0.1"

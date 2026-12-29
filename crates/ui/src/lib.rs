@@ -1,6 +1,7 @@
 //! 로컬 웹 화면. HTML 은 모두 서버에서 만들고 값은 askama 가 이스케이프한다.
 
 mod history;
+mod local;
 mod security;
 mod view;
 
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use history::History;
+pub use local::{Error, Server, bind};
 pub use security::new_token;
 use view::{FilterRow, Grid, HomePage, Nav, SqlPage, SqlResult, TablePage};
 

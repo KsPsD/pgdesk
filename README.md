@@ -2,12 +2,14 @@
 
 PostgreSQL 스키마와 데이터를 읽기 전용으로 살펴보는 개인 도구. `--connection` 이 없으면 모의 데이터를 읽는다.
 
-- `pgdesk.app`: 더블클릭하면 브라우저로 열린다. 연결은 화면 왼쪽 위에서 고르고(다음에도 그 연결로 열린다. 프로덕션은 매번 고른다), 앱을 끝내면 서버도 끝난다. `./app/build.sh` 가 `~/Applications` 에 만든다
-- `pgdesk-ui`: 같은 화면을 터미널에서 켠다 (출력된 주소로 연다)
+- `pgdesk.app`: Tauri 로 만든 맥 앱. 연결은 화면 왼쪽 위에서 고르고, 다음에도 그 연결로 열린다(프로덕션은 매번 고른다). `./app/build.sh` 가 `~/Applications` 에 만든다
+- `pgdesk-ui`: 같은 화면을 브라우저로 본다 (출력된 주소로 연다)
 - `pgdesk`: JSON 을 내는 CLI
 - `pgdesk mcp`: 표준 입출력 MCP 서버
 
 ```sh
+cargo install --path crates/agent   # pgdesk 명령
+
 pgdesk tables
 pgdesk describe demo customers
 pgdesk browse demo customers --filter '{"column":"city","op":"eq","value":"가상시"}' --max-rows 20
@@ -50,7 +52,7 @@ echo 'select 1' | pgdesk sql
 
 ## 확인
 
-- `./check.sh`: 형식, 린트, 모의 데이터 시험
+- `./check.sh`: 형식, 린트, 모의 데이터 시험 (앱까지 빌드하므로 맥에서 돌린다)
 - `./check-postgres.sh`: 임시 PostgreSQL 컨테이너로 실제 서버 시험 (Docker 필요)
 
 설계는 [docs/design.md](docs/design.md).
