@@ -40,6 +40,12 @@ pub struct Connection {
     /// 인증서에서 확인할 이름. SSH 너머의 `host` 가 `localhost` 일 때 쓴다.
     #[serde(default)]
     pub tls_name: Option<String>,
+    /// 프로덕션. 쓰기 권한이 있는 계정을 거부하고 한도를 줄인다.
+    #[serde(default)]
+    pub production: bool,
+    /// 프로덕션을 CLI 와 MCP 에도 연다. 읽은 데이터가 모델로 넘어갈 수 있다.
+    #[serde(default)]
+    pub agents: bool,
     /// 셸을 거치지 않고 실행한다.
     #[serde(default)]
     pub password_command: Option<Vec<String>>,
@@ -59,11 +65,23 @@ impl Connection {
         Self::parse(&Self::read()?, name)
     }
 
-    /// 고를 수 있는 이름. 설정이 없거나 잘못됐으면 비어 있다.
-    pub fn names() -> Vec<String> {
-        let all: BTreeMap<String, serde::de::IgnoredAny> =
+    /// 고를 수 있는 이름과 프로덕션 여부. 설정이 없거나 잘못됐으면 비어 있다.
+    pub fn names() -> Vec<(String, bool)> {
+        #[derive(Deserialize)]
+        struct Flag {
+            #[serde(default)]
+            production: bool,
+        }
+        let all: BTreeMap<String, Flag> =
             Self::read().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        all.into_keys().collect()
+        all.into_iter().map(|(name, flag)| (name, flag.production)).collect()
+    }
+
+    pub fn for_agents(&self) -> Result<(), DbError> {
+        if self.production && !self.agents {
+            return Err(invalid("프로덕션 연결은 CLI 와 MCP 에서 막혀 있습니다. 화면에서 여세요"));
+        }
+        Ok(())
     }
 
     fn read() -> Result<String, DbError> {
@@ -200,6 +218,16 @@ mod tests {
         // SSH 서버에서 DB 까지도 평문이면 안 된다.
         assert!(with("me@box", r#""host":"db.example.com","tls":"disable""#).is_err());
         assert!(parse(r#""host":"h","dbname":"d","user":"u","tls_name":"n""#).is_err());
+    }
+
+    #[test]
+    fn production_is_closed_to_agents_unless_opened() {
+        let with = |rest| {
+            parse(&format!(r#""host":"h","dbname":"d","user":"u"{rest}"#)).unwrap().for_agents()
+        };
+        assert!(with("").is_ok());
+        assert!(with(r#","production":true"#).is_err());
+        assert!(with(r#","production":true,"agents":true"#).is_ok());
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ pub fn text(value: &Value) -> String {
     }
 }
 
-fn path(table: &TableRef) -> String {
+pub fn path(table: &TableRef) -> String {
     let encode = |s: &str| {
         // 경로에서는 공백을 + 로 쓸 수 없다.
         form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>().replace('+', "%20")
@@ -33,6 +33,7 @@ pub struct Nav {
     /// 이름, 보이는 글자, 지금 고른 것인지
     pub sources: Vec<(String, String, bool)>,
     pub demo: bool,
+    pub production: bool,
     pub schemas: Vec<(String, Vec<NavTable>)>,
 }
 
@@ -45,14 +46,19 @@ pub struct NavTable {
 impl Nav {
     pub fn new(
         source: &str,
-        names: Vec<String>,
+        production: bool,
+        names: Vec<(String, bool)>,
         tables: &[TableInfo],
         current: Option<&TableRef>,
     ) -> Self {
-        let mut sources: Vec<_> = std::iter::once("demo".to_owned())
+        let mut sources: Vec<_> = std::iter::once(("demo".to_owned(), false))
             .chain(names)
-            .map(|name| {
-                let label = if name == "demo" { "모의 데이터".into() } else { name.clone() };
+            .map(|(name, production)| {
+                let label = match (name.as_str(), production) {
+                    ("demo", _) => "모의 데이터".into(),
+                    (_, true) => format!("{name} (프로덕션)"),
+                    (_, false) => name.clone(),
+                };
                 let chosen = name == source;
                 (name, label, chosen)
             })
@@ -75,7 +81,7 @@ impl Nav {
                 _ => schemas.push((table.schema.clone(), vec![item])),
             }
         }
-        Self { source: source.into(), sources, demo: source == "demo", schemas }
+        Self { source: source.into(), sources, demo: source == "demo", production, schemas }
     }
 }
 
@@ -172,8 +178,8 @@ pub struct TablePage {
 }
 
 impl TablePage {
-    pub fn new(nav: Nav, info: &TableInfo, filters: Vec<FilterRow>, continued: bool) -> Self {
-        let mut view = Self {
+    pub fn new(nav: Nav, info: &TableInfo, filters: Vec<FilterRow>) -> Self {
+        Self {
             nav,
             schema: info.table.schema.clone(),
             name: info.table.name.clone(),
@@ -188,12 +194,10 @@ impl TablePage {
             first: None,
             next: None,
             error: None,
-        };
-        view.first = continued.then(|| view.link(&[]));
-        view
+        }
     }
 
-    fn link(&self, after: &[Value]) -> String {
+    pub fn query(&self, after: &[Value]) -> String {
         let mut query = form_urlencoded::Serializer::new(String::new());
         for f in &self.filters {
             query.append_pair("c", &f.column).append_pair("o", &f.op).append_pair("v", &f.value);
@@ -201,11 +205,10 @@ impl TablePage {
         for value in after {
             query.append_pair("a", &text(value));
         }
-        format!("{}?{}", self.path, query.finish())
+        query.finish()
     }
 
     pub fn set_page(&mut self, page: &Page) {
-        self.next = page.next_cursor().map(|after| self.link(&after));
         self.grid = Some(Grid::new(&page.columns, &page.key, &page.rows, page.stop));
     }
 }
@@ -214,6 +217,7 @@ impl TablePage {
 #[template(path = "sql.html")]
 pub struct SqlPage {
     pub nav: Nav,
+    pub history: Vec<String>,
 }
 
 #[derive(Template)]

@@ -308,3 +308,24 @@ async fn dropped_connection_is_reported_once_then_replaced() {
     assert_eq!(killed, Err(DbError::ConnectionLost));
     assert!(sql(&client, "SELECT 1").await.is_ok());
 }
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
+async fn production_takes_only_accounts_that_cannot_write_and_smaller_limits() {
+    let production = |user, password| {
+        let mut connection = connection(user, password);
+        connection.production = true;
+        client_for(connection)
+    };
+    let writer = production("reader", "reader-pw").call(Command::Tables, TIMEOUT).await;
+    assert!(matches!(&writer, Err(DbError::Connect(m)) if m.contains("쓰기")), "{writer:?}");
+
+    let viewer = production("viewer", "viewer-pw");
+    assert!(!tables(&viewer).await.is_empty());
+    let small = Limits { max_rows: 500, ..LIMITS };
+    assert!(sql_with(&viewer, "SELECT 1", small).await.is_ok());
+    assert!(matches!(sql(&viewer, "SELECT 1").await, Err(DbError::InvalidRequest(_))));
+    let slow = Command::Sql { text: "SELECT 1".into(), limits: small };
+    let slow = viewer.call(slow, Duration::from_secs(60)).await;
+    assert!(matches!(slow, Err(DbError::InvalidRequest(_))));
+}

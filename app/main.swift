@@ -1,11 +1,10 @@
 // pgdesk-ui 를 켜고 브라우저로 여는 껍데기. 앱을 끝내면 서버도 끝난다.
 import AppKit
 
-final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class App: NSObject, NSApplicationDelegate {
     private var server: Process?
     private var input: Pipe?
     private var page: URL?
-    private let connections = NSMenu(title: "연결")
     private var chosen: String? {
         get { UserDefaults.standard.string(forKey: "connection") }
         set { UserDefaults.standard.set(newValue, forKey: "connection") }
@@ -17,12 +16,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         app.addItem(withTitle: "브라우저로 열기", action: #selector(show), keyEquivalent: "o").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "pgdesk 종료", action: #selector(NSApplication.terminate), keyEquivalent: "q")
-        connections.delegate = self
-        for menu in [app, connections] {
-            let item = NSMenuItem()
-            item.submenu = menu
-            main.addItem(item)
-        }
+        let item = NSMenuItem()
+        item.submenu = app
+        main.addItem(item)
         NSApp.mainMenu = main
         if let name = chosen, !names().contains(name) { chosen = nil }
         start()
@@ -35,36 +31,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_: Notification) { stop() }
 
-    func menuNeedsUpdate(_ menu: NSMenu) { fill(menu) }
-    func applicationDockMenu(_: NSApplication) -> NSMenu? {
-        let menu = NSMenu()
-        fill(menu)
-        return menu
-    }
-
-    private func fill(_ menu: NSMenu) {
-        menu.removeAllItems()
-        for name in [nil] + names().map(Optional.some) {
-            let item = NSMenuItem(title: name ?? "모의 데이터", action: #selector(choose), keyEquivalent: "")
-            item.target = self
-            item.representedObject = name
-            item.state = name == chosen ? .on : .off
-            menu.addItem(item)
-        }
-    }
-
-    /// 이름만 읽는다. 내용 검사는 pgdesk-ui 가 한다.
+    /// 앱을 켤 때 바로 열어도 되는 연결. 프로덕션은 화면에서 매번 고른다.
     private func names() -> [String] {
         let file = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/pgdesk/connections.json")
         guard let data = try? Data(contentsOf: file),
               let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        return all.keys.sorted()
-    }
-
-    @objc private func choose(_ item: NSMenuItem) {
-        chosen = item.representedObject as? String
-        start()
+        return all.filter { ($0.value as? [String: Any])?["production"] as? Bool != true }.map(\.key)
     }
 
     @objc private func show() {

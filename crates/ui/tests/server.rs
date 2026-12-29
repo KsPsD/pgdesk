@@ -2,7 +2,7 @@
 
 use pgdesk_core::fake::FakeSource;
 use pgdesk_core::{Client, DbError};
-use pgdesk_ui::{Database, Sources};
+use pgdesk_ui::{Database, History, Sources};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,14 +14,16 @@ async fn start() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let sources = Sources {
-        names: Box::new(|| vec!["other".into()]),
+        names: Box::new(|| vec![("other".into(), false), ("live".into(), true)]),
         open: Box::new(|name| match name {
-            "demo" | "other" => Ok(Database {
+            "demo" | "other" | "live" => Ok(Database {
                 browse: Client::new(FakeSource::default),
                 sql: Client::new(FakeSource::default),
+                production: name == "live",
             }),
             _ => Err(DbError::InvalidRequest("그 이름의 연결 설정이 없습니다".into())),
         }),
+        history: History::open(None),
     };
     let app = pgdesk_ui::app(sources, "demo".into(), port, TOKEN.into()).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -62,6 +64,14 @@ async fn post(port: u16, path: &str, body: &str) -> (u16, String) {
     finish(open(port, &format!("POST {path}"), &signed_in(port), body).await).await
 }
 
+/// 필터를 걸고 받은 주소를 연다.
+async fn view(port: u16, path: &str, query: &str) -> (u16, String) {
+    let query = query.replace('%', "%25").replace('=', "%3D").replace('&', "%26");
+    let (code, text) = post(port, "/view", &format!("path={path}&query={query}")).await;
+    assert_eq!(code, 200);
+    get(port, text.split("\r\n\r\n").nth(1).unwrap()).await
+}
+
 fn run_body(sql: &str, op: &str) -> String {
     format!("source=demo&sql={sql}&op={op}&max_rows=100&timeout_s=60")
 }
@@ -99,11 +109,14 @@ async fn pages_are_not_cached_and_have_a_strict_policy() {
 #[tokio::test]
 async fn browsing_follows_next_link_and_keeps_filters() {
     let port = start().await;
-    let (_, first) = get(port, "/t/demo/customers?c=active&o=eq&v=true").await;
+    let (_, first) = view(port, "/t/demo/customers", "c=active&o=eq&v=true").await;
     assert!(first.contains("고객-0199") && !first.contains("고객-0002"));
     let link = first.split("rel=\"next\"").next().unwrap().rsplit("<a href=\"").next().unwrap();
-    let link = link.split('"').next().unwrap().replace("&amp;", "&").replace("&#38;", "&");
-    assert_eq!(link, "/t/demo/customers?c=active&o=eq&v=true&a=199");
+    let link = link.split('"').next().unwrap().to_owned();
+    assert_eq!(link, "/t/demo/customers?q=1", "주소에 필터 값이 없어야 한다");
+    assert_eq!(get(port, "/t/demo/events_without_key?q=1").await.0, 400);
+    assert_eq!(get(port, "/t/demo/customers?q=99").await.0, 400);
+    assert_eq!(post(port, "/view", "path=//evil.example&query=a").await.0, 400);
     let (code, second) = get(port, &link).await;
     assert_eq!(code, 200);
     assert!(second.contains("고객-0201") && !second.contains("고객-0199"));
@@ -113,7 +126,7 @@ async fn browsing_follows_next_link_and_keeps_filters() {
 async fn hostile_filter_is_escaped_and_kept_with_the_error() {
     let port = start().await;
     let evil = "%22%3E%3Cscript%3Ealert(1)%3C/script%3E";
-    let (code, text) = get(port, &format!("/t/demo/customers?c=id&o=eq&v={evil}")).await;
+    let (code, text) = view(port, "/t/demo/customers", &format!("c=id&o=eq&v={evil}")).await;
     assert_eq!(code, 400);
     assert!(text.contains("정수를 입력하세요"));
     assert!(text.contains("alert(1)") && !text.contains("<script>alert"));
@@ -130,6 +143,9 @@ async fn table_without_key_explains_why_there_is_no_next_page() {
 async fn sql_results_and_errors_are_shown() {
     let port = start().await;
     let (_, big) = post(port, "/sql/run", &run_body("demo+big", "a")).await;
+    // 모의 원본은 EXPLAIN 을 모른다. 앞에 붙었으면 원래 결과가 나오지 않는다.
+    let (_, plan) = post(port, "/sql/run", &(run_body("demo+big", "p") + "&explain=true")).await;
+    assert!(!plan.contains("100행"));
     assert!(big.contains("100행") && big.contains("행 한도까지만"));
     let (code, denied) = post(port, "/sql/run", &run_body("demo+write", "b")).await;
     assert_eq!(code, 200);
@@ -178,4 +194,22 @@ async fn choosing_a_source_applies_to_new_requests_and_stops_stale_tabs() {
     let (code, stale) = post(port, "/sql/run", &run_body("select+1", "a")).await;
     assert_eq!(code, 400);
     assert!(stale.contains("다른 탭에서 연결을 바꿨습니다"));
+}
+
+#[tokio::test]
+async fn production_is_marked_and_history_belongs_to_each_source() {
+    let port = start().await;
+    assert_eq!(post(port, "/sql/run", &run_body("select+1", "a")).await.0, 200);
+    let (_, demo) = get(port, "/sql").await;
+    assert!(demo.contains("class=\"past\">select 1<") && !demo.contains("class=\"production\""));
+    assert!(demo.contains("live (프로덕션)") && demo.contains("60초"));
+
+    assert_eq!(post(port, "/source", "source=live").await.0, 204);
+    let (_, live) = get(port, "/sql").await;
+    assert!(live.contains("<body class=\"production\">") && live.contains("<strong>프로덕션"));
+    assert!(!live.contains("class=\"past\"") && !live.contains("60초"));
+
+    assert_eq!(post(port, "/source", "source=demo").await.0, 204);
+    assert_eq!(post(port, "/sql/history/clear", "").await.0, 204);
+    assert!(!get(port, "/sql").await.1.contains("class=\"past\""));
 }

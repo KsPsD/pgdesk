@@ -1,8 +1,10 @@
 use clap::Parser;
 use pgdesk_core::Client;
-use pgdesk_ui::{Database, Sources};
+use pgdesk_postgres::Connection;
+use pgdesk_ui::{Database, History, Sources};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::net::TcpListener;
 
@@ -48,13 +50,20 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let token = pgdesk_ui::new_token()?;
     println!("http://127.0.0.1:{port}/?token={token}");
     let sources = Sources {
-        names: Box::new(pgdesk_postgres::Connection::names),
+        names: Box::new(Connection::names),
         open: Box::new(|name| {
+            let production = name != "demo" && Connection::load(name)?.production;
             let (_, open) = pgdesk_postgres::open((name != "demo").then_some(name))?;
-            // 맥 앱이 읽어 다음에도 같은 연결로 연다.
-            let _ = writeln!(std::io::stdout(), "connection {name}");
-            Ok(Database { browse: Client::new(open.clone()), sql: Client::new(open) })
+            // 맥 앱이 읽어 다음에도 같은 연결로 연다. 프로덕션은 매번 직접 고르게 한다.
+            if !production {
+                let _ = writeln!(std::io::stdout(), "connection {name}");
+            }
+            Ok(Database { browse: Client::new(open.clone()), sql: Client::new(open), production })
         }),
+        history: History::open(
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".config/pgdesk/sql-history.json")),
+        ),
     };
     axum::serve(listener, pgdesk_ui::app(sources, name, port, token)?).await?;
     Ok(())

@@ -2,7 +2,7 @@
 
 PostgreSQL 스키마와 데이터를 읽기 전용으로 살펴보는 개인 도구. `--connection` 이 없으면 모의 데이터를 읽는다.
 
-- `pgdesk.app`: 더블클릭하면 브라우저로 열린다. 연결은 화면 왼쪽 위에서 고르고(다음에도 그 연결로 열린다), 앱을 끝내면 서버도 끝난다. `./app/build.sh` 가 `~/Applications` 에 만든다
+- `pgdesk.app`: 더블클릭하면 브라우저로 열린다. 연결은 화면 왼쪽 위에서 고르고(다음에도 그 연결로 열린다. 프로덕션은 매번 고른다), 앱을 끝내면 서버도 끝난다. `./app/build.sh` 가 `~/Applications` 에 만든다
 - `pgdesk-ui`: 같은 화면을 터미널에서 켠다 (출력된 주소로 연다)
 - `pgdesk`: JSON 을 내는 CLI
 - `pgdesk mcp`: 표준 입출력 MCP 서버
@@ -39,6 +39,8 @@ echo 'select 1' | pgdesk sql
    ```
 
    SSH 서버를 거치려면 `"ssh": "user@server"` 를 더한다. `host` 와 `port` 는 그 서버에서 본 주소다. `host` 가 `localhost` 면 인증서의 이름을 `"tls_name"` 에 적는다. 비밀번호를 묻지 않는 SSH 접속이 이미 돼 있어야 한다.
+
+   프로덕션에는 `"production": true` 를 더한다. 쓰기나 관리 권한이 있는 계정이면 접속을 거부하고, 500행과 30초로 줄이고, 화면을 빨갛게 하고, CSV 저장을 숨긴다. 앱을 켤 때 저절로 열리지 않는다. CLI 와 MCP 는 `"agents": true` 까지 적어야 열린다.
 
    맥 앱에서 켜면 셸의 `PATH` 가 없으므로 Homebrew 명령은 전체 경로로 적는다.
 

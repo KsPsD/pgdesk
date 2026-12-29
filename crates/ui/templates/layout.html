@@ -7,9 +7,9 @@
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
-<body>
+<body{% if nav.production %} class="production"{% endif %}>
 <aside>
-  <header><a class="brand" href="/">pgdesk</a> <span class="tag">읽기 전용</span>
+  <header><a class="brand" href="/">pgdesk</a> <span class="tag">{% if nav.production %}<strong>프로덕션</strong> · {% endif %}읽기 전용</span>
     <select id="source" aria-label="연결" autocomplete="off">
     {% for s in nav.sources %}<option value="{{ s.0 }}"{% if s.2 %} selected{% endif %}>{{ s.1 }}</option>
     {% endfor %}
@@ -28,6 +28,7 @@
   {% endfor %}
   </nav>
 </aside>
+<dialog id="cell" aria-label="셀 내용"><div class="bar"><strong></strong><button type="button" class="copy">복사</button><button type="button" class="close">닫기</button></div><pre tabindex="0"></pre></dialog>
 <main>{% block main %}{% endblock %}</main>
 </body>
 </html>

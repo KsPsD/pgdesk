@@ -59,6 +59,31 @@ SELECT EXISTS (
       AND (r.rolsuper OR r.rolname IN ('pg_execute_server_program', 'pg_write_server_files'))
 )";
 
+/// 프로덕션에서 거부할 계정. 읽기 전용 트랜잭션에만 기대지 않는다.
+/// 확장이 모두에게 열어 둔 테이블(`pg_cron` 등)은 세지 않는다.
+const CAN_WRITE: &str = "
+SELECT EXISTS (
+    SELECT FROM pg_catalog.pg_roles r
+    WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
+      AND (r.rolcreaterole OR r.rolcreatedb
+           OR r.rolname IN ('rds_superuser', 'pg_write_all_data', 'pg_signal_backend'))
+) OR EXISTS (
+    SELECT FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'v', 'f')
+      AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+      AND (pg_catalog.has_table_privilege(session_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+           OR pg_catalog.has_any_column_privilege(session_user, c.oid, 'INSERT, UPDATE'))
+      AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_depend d
+          WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+      )
+)";
+
+/// 프로덕션 한도.
+const PRODUCTION_TIMEOUT: Duration = Duration::from_secs(30);
+const PRODUCTION_ROWS: usize = 500;
+
 struct Live {
     client: Client,
     tls: MakeRustlsConnect,
@@ -78,11 +103,21 @@ impl PgSource {
         Self { connection, runtime: None, live: None }
     }
 
+    fn check_rows(&self, limits: Limits) -> Result<(), DbError> {
+        if self.connection.production && limits.max_rows > PRODUCTION_ROWS {
+            return Err(DbError::InvalidRequest("프로덕션에서는 500행까지만 읽습니다".into()));
+        }
+        Ok(())
+    }
+
     fn run<T>(
         &mut self,
         ctx: &OpContext,
         work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
+        if self.connection.production && ctx.remaining() > PRODUCTION_TIMEOUT {
+            return Err(DbError::InvalidRequest("프로덕션에서는 30초까지만 쓸 수 있습니다".into()));
+        }
         if self.runtime.is_none() {
             let runtime = Builder::new_current_thread().enable_all().build();
             self.runtime = Some(runtime.map_err(|_| DbError::Internal)?);
@@ -201,6 +236,15 @@ async fn connect(connection: &Connection) -> Result<Live, DbError> {
         return Err(DbError::Connect(
             "슈퍼유저나 서버 파일·프로그램 권한이 있는 계정은 쓸 수 없습니다. 읽기 전용 계정을 만드세요",
         ));
+    }
+    if connection.production {
+        let can_write: bool =
+            client.query_one(CAN_WRITE, &[]).await.map_err(failed)?.try_get(0).map_err(failed)?;
+        if can_write {
+            return Err(DbError::Connect(
+                "프로덕션에는 쓰기나 관리 권한이 없는 계정만 쓸 수 있습니다",
+            ));
+        }
     }
     Ok(Live { client, tls, _ssh: ssh })
 }
@@ -390,6 +434,7 @@ impl DataSource for PgSource {
     }
 
     fn browse(&mut self, request: &BrowseRequest, ctx: &OpContext) -> Result<Page, DbError> {
+        self.check_rows(request.limits)?;
         self.run(ctx, async |tx| {
             let info = catalog(tx, Some(&request.table)).await?.pop().ok_or_else(|| {
                 DbError::InvalidRequest("테이블이 없거나 읽을 권한이 없습니다".into())
@@ -416,6 +461,7 @@ impl DataSource for PgSource {
         limits: Limits,
         ctx: &OpContext,
     ) -> Result<SqlOutcome, DbError> {
+        self.check_rows(limits)?;
         let invalid = |m: &str| Err(DbError::InvalidRequest(m.into()));
         if sql.contains('\0') {
             return invalid("SQL 에 쓸 수 없는 문자가 있습니다");

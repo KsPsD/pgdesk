@@ -1,4 +1,5 @@
 CREATE ROLE reader LOGIN PASSWORD 'reader-pw';
+CREATE ROLE viewer LOGIN PASSWORD 'viewer-pw';
 CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'boss-pw';
 CREATE SCHEMA app;
 GRANT USAGE, CREATE ON SCHEMA app TO reader;
@@ -29,7 +30,8 @@ CREATE SEQUENCE app.counter;
 CREATE TABLE app.writable (id int PRIMARY KEY);
 CREATE TABLE app.wide AS SELECT i AS id, repeat('x', 100000) AS body FROM generate_series(1, 300) i;
 
-GRANT SELECT ON ALL TABLES IN SCHEMA app TO reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA app TO reader, viewer;
+GRANT USAGE ON SCHEMA app TO viewer;
 GRANT ALL ON app.writable, app.people TO reader;
 GRANT ALL ON SEQUENCE app.counter TO reader;
 CREATE TABLE app.secret (id int PRIMARY KEY);

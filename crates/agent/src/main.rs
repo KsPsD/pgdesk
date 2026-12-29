@@ -163,7 +163,11 @@ async fn main() -> ExitCode {
             );
         }
     };
-    let (source, open) = match pgdesk_postgres::open(cli.connection.as_deref()) {
+    let name = cli.connection.as_deref();
+    let allowed = name.filter(|n| *n != "demo").map_or(Ok(()), |name| {
+        pgdesk_postgres::Connection::load(name).and_then(|c| c.for_agents())
+    });
+    let (source, open) = match allowed.and_then(|()| pgdesk_postgres::open(name)) {
         Ok(opened) => opened,
         Err(error) => return print(cli.connection.as_deref(), &Err(error)),
     };

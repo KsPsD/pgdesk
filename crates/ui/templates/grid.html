@@ -1,6 +1,7 @@
+<div class="bar tools"><button type="button" class="csv">CSV 저장</button><span class="hint">셀을 누르면 전체 내용을 봅니다</span></div>
 <div class="grid" tabindex="0" role="region" aria-label="결과">
 <table>
-<thead><tr>{% for h in grid.heads %}<th scope="col">{{ h.name }}{% if h.key %} <span class="key">키</span>{% endif %}<small>{{ h.ty }}{% if h.nullable %} · null 가능{% endif %}</small></th>{% endfor %}</tr></thead>
+<thead><tr>{% for h in grid.heads %}<th scope="col" data-name="{{ h.name }}">{{ h.name }}{% if h.key %} <span class="key">키</span>{% endif %}<small>{{ h.ty }}{% if h.nullable %} · null 가능{% endif %}</small></th>{% endfor %}</tr></thead>
 <tbody>
 {% for row in grid.rows %}<tr>{% for c in row %}<td class="{{ c.class }}" title="{{ c.text }}">{% if c.class == "empty" %}빈 문자열{% else %}{{ c.text }}{% endif %}</td>{% endfor %}</tr>
 {% endfor %}

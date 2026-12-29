@@ -7,12 +7,19 @@
   <textarea name="sql" rows="8" spellcheck="false" autocomplete="off" aria-label="SQL" required></textarea>
   <div class="bar">
     <button class="primary" id="run">실행</button>
+    <button name="explain" value="true" id="explain">실행 계획</button>
     <button type="button" id="cancel" disabled>취소</button>
-    <label>최대 행 <select name="max_rows"><option>100</option><option>500</option><option>1000</option></select></label>
-    <label>제한 시간 <select name="timeout_s"><option value="10">10초</option><option value="30">30초</option><option value="60">60초</option></select></label>
+    <label>최대 행 <select name="max_rows"><option>100</option><option>500</option>{% if !nav.production %}<option>1000</option>{% endif %}</select></label>
+    <label>제한 시간 <select name="timeout_s"><option value="10">10초</option><option value="30">30초</option>{% if !nav.production %}<option value="60">60초</option>{% endif %}</select></label>
     <span id="sql-status" role="status"></span>
   </div>
 </form>
 <p class="hint">한 문장씩 읽기 전용으로 실행합니다.{% if nav.demo %} 모의 데이터에서는 <code>select 1</code>, <code>demo big</code>, <code>demo slow</code>, <code>demo error</code>, <code>demo write</code>, <code>demo lost</code> 만 됩니다.{% endif %}</p>
+{% if !history.is_empty() %}
+<details id="history"><summary>실행 기록 {{ history.len() }}개</summary>
+  <ul>{% for h in history %}<li><button type="button" class="past">{{ h }}</button></li>{% endfor %}</ul>
+  <button type="button" id="clear-history">이 연결의 기록 지우기</button>
+</details>
+{% endif %}
 <section id="sql-result"></section>
 {% endblock %}

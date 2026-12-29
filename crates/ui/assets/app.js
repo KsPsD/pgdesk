@@ -37,12 +37,20 @@ if (filters) {
     $("#filter-rows").append($("#filter-template").content.cloneNode(true));
     $("#filter-rows").lastElementChild.querySelector("select").focus();
   });
+  // 필터 값이 주소와 브라우저 기록에 남지 않게 번호로 바꿔 연다.
+  filters.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const query = new URLSearchParams(new FormData(filters)).toString();
+    const body = new URLSearchParams({ path: filters.getAttribute("action"), query });
+    const response = await fetch("/view", { method: "POST", body });
+    if (response.ok) location.href = await response.text();
+  });
   document.querySelectorAll("#filter-rows .filter").forEach(sync);
 }
 
 const form = $("#sql-form");
 if (form) {
-  const [run, cancel, status, result] = ["#run", "#cancel", "#sql-status", "#sql-result"].map($);
+  const [run, explain, cancel, status, result] = ["#run", "#explain", "#cancel", "#sql-status", "#sql-result"].map($);
   let op = null;
   let aborter = null;
   const post = (url, fields, signal) =>
@@ -53,12 +61,14 @@ if (form) {
     if (op) return;
     op = crypto.randomUUID();
     aborter = new AbortController();
-    run.disabled = true;
+    // 비활성화한 버튼의 값은 빠지므로 먼저 모은다.
+    const fields = [...new FormData(form, event.submitter), ["op", op]];
+    run.disabled = explain.disabled = true;
     cancel.disabled = false;
     status.textContent = "실행 중";
     result.replaceChildren();
     try {
-      const response = await post("/sql/run", [...new FormData(form), ["op", op]], aborter.signal);
+      const response = await post("/sql/run", fields, aborter.signal);
       // 서버가 값을 이스케이프해 만든 조각이다.
       result.innerHTML = await response.text();
       status.textContent = "";
@@ -68,7 +78,7 @@ if (form) {
         : "pgdesk 서버에 연결하지 못했습니다";
     } finally {
       op = null;
-      run.disabled = false;
+      run.disabled = explain.disabled = false;
       cancel.disabled = true;
     }
   });
@@ -83,4 +93,54 @@ if (form) {
   form.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) form.requestSubmit();
   });
+  $("#history")?.addEventListener("click", async (event) => {
+    if (event.target.matches(".past")) {
+      form.elements.sql.value = event.target.textContent;
+      form.elements.sql.focus();
+    } else if (event.target.matches("#clear-history")) {
+      const cleared = await fetch("/sql/history/clear", { method: "POST" });
+      if (cleared.ok) $("#history").remove();
+    }
+  });
 }
+
+const cell = $("#cell");
+const pretty = (text) => {
+  if (!/^\s*[[{]/.test(text)) return text;
+  // 큰 정수가 바뀌면 원래 글자를 그대로 보여 준다.
+  try {
+    const value = JSON.parse(text);
+    return /\d{16}/.test(text) ? text : JSON.stringify(value, null, 2);
+  } catch {
+    return text;
+  }
+};
+const csv = (table) => {
+  const quote = (text) => `"${text.replaceAll('"', '""')}"`;
+  const heads = [...table.tHead.rows[0].cells].map((th) => quote(th.dataset.name));
+  const rows = [...table.tBodies[0].rows].map((row) =>
+    // NULL 은 빈칸, 빈 문자열은 "" 로 구분한다.
+    [...row.cells].map((td) => (td.classList.contains("null") ? "" : quote(td.title))).join(","),
+  );
+  return [heads.join(","), ...rows].join("\r\n");
+};
+document.addEventListener("click", (event) => {
+  const td = event.target.closest(".grid td");
+  if (td && getSelection().isCollapsed) {
+    cell.querySelector("strong").textContent = td.closest("table").tHead.rows[0].cells[td.cellIndex].dataset.name;
+    cell.querySelector("pre").textContent = pretty(td.title);
+    cell.showModal();
+  } else if (event.target === cell || event.target.closest("#cell .close")) {
+    cell.close();
+  } else if (event.target.closest("#cell .copy")) {
+    navigator.clipboard.writeText(cell.querySelector("pre").textContent);
+  } else if (event.target.closest(".csv")) {
+    const table = event.target.closest(".tools").nextElementSibling.querySelector("table");
+    const link = document.createElement("a");
+    // 엑셀이 한글을 읽도록 BOM 을 붙인다.
+    link.href = URL.createObjectURL(new Blob(["\ufeff", csv(table)], { type: "text/csv" }));
+    link.download = `pgdesk-${new Date().toISOString().slice(0, 19).replaceAll(":", "")}.csv`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }
+});

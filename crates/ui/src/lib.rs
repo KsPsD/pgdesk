@@ -1,5 +1,6 @@
 //! 로컬 웹 화면. HTML 은 모두 서버에서 만들고 값은 askama 가 이스케이프한다.
 
+mod history;
 mod security;
 mod view;
 
@@ -16,19 +17,23 @@ use pgdesk_core::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+pub use history::History;
 pub use security::new_token;
 use view::{FilterRow, Grid, HomePage, Nav, SqlPage, SqlResult, TablePage};
 
 const BROWSE_LIMITS: Limits = Limits { max_rows: 100, max_bytes: 1024 * 1024 };
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 이보다 오래된 테이블 목록은 다시 읽는다. 첫 화면은 항상 다시 읽는다.
+const CATALOG_AGE: Duration = Duration::from_secs(300);
 const SQL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// 느린 SQL 이 탐색을 막지 않게 연결을 나눈다.
 pub struct Database {
     pub browse: Client,
     pub sql: Client,
+    pub production: bool,
 }
 
 type Open = dyn Fn(&str) -> Result<Database, DbError> + Send + Sync;
@@ -36,19 +41,26 @@ type Open = dyn Fn(&str) -> Result<Database, DbError> + Send + Sync;
 /// 화면에서 고를 수 있는 원본. 모의 데이터의 이름은 `demo` 다.
 pub struct Sources {
     /// 설정 파일을 고치면 다음 화면부터 보이도록 매번 부른다.
-    pub names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// 이름과 프로덕션 여부.
+    pub names: Box<dyn Fn() -> Vec<(String, bool)> + Send + Sync>,
     pub open: Box<Open>,
+    pub history: History,
 }
 
 struct Current {
     name: String,
     db: Database,
+    catalog: Mutex<Option<(Instant, Catalog)>>,
 }
+
+type Catalog = Arc<Vec<TableInfo>>;
 
 pub(crate) struct App {
     sources: Sources,
     current: Mutex<Arc<Current>>,
     running: Mutex<HashMap<String, CancelHandle>>,
+    /// 경로와 조회 조건. 주소에는 번호만 넣어 필터 값이 브라우저 기록에 남지 않게 한다.
+    views: Mutex<Vec<(String, String)>>,
     port: u16,
     token: String,
 }
@@ -60,7 +72,26 @@ impl App {
     }
 
     fn nav(&self, current: &Current, tables: &[TableInfo], table: Option<&TableRef>) -> Nav {
-        Nav::new(&current.name, (self.sources.names)(), tables, table)
+        Nav::new(&current.name, current.db.production, (self.sources.names)(), tables, table)
+    }
+
+    fn view_url(&self, path: &str, query: String) -> String {
+        if query.is_empty() {
+            return path.into();
+        }
+        let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        let view = (path.to_owned(), query);
+        let id = views.iter().position(|v| *v == view).unwrap_or_else(|| {
+            views.push(view);
+            views.len() - 1
+        });
+        format!("{path}?q={id}")
+    }
+
+    fn view_query(&self, path: &str, id: &str) -> Option<String> {
+        let views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        let (owner, query) = views.get(id.parse::<usize>().ok()?)?;
+        (owner == path).then(|| query.clone())
     }
 }
 
@@ -70,18 +101,21 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
     let db = (sources.open)(&name)?;
     let state = Arc::new(App {
         sources,
-        current: Mutex::new(Arc::new(Current { name, db })),
+        current: Mutex::new(Arc::new(Current { name, db, catalog: Mutex::default() })),
         running: Mutex::default(),
+        views: Mutex::default(),
         port,
         token,
     });
     Ok(Router::new()
         .route("/", get(home))
         .route("/t/{schema}/{table}", get(table))
+        .route("/view", post(make_view))
         .route("/source", post(choose))
         .route("/sql", get(sql_page))
         .route("/sql/run", post(run_sql))
         .route("/sql/cancel", post(cancel_sql))
+        .route("/sql/history/clear", post(clear_history))
         .route("/style.css", get(|| asset("text/css", include_str!("../assets/style.css"))))
         .route("/app.js", get(|| asset("text/javascript", include_str!("../assets/app.js"))))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), security::guard))
@@ -119,7 +153,7 @@ struct ChooseForm {
 async fn choose(State(app): Shared, Form(form): Form<ChooseForm>) -> Response {
     match (app.sources.open)(&form.source) {
         Ok(db) => {
-            let next = Arc::new(Current { name: form.source, db });
+            let next = Arc::new(Current { name: form.source, db, catalog: Mutex::default() });
             *app.current.lock().unwrap_or_else(PoisonError::into_inner) = next;
             StatusCode::NO_CONTENT.into_response()
         }
@@ -127,16 +161,40 @@ async fn choose(State(app): Shared, Form(form): Form<ChooseForm>) -> Response {
     }
 }
 
-async fn catalog(current: &Current) -> Result<Vec<TableInfo>, DbError> {
+async fn catalog(current: &Current, fresh: bool) -> Result<Catalog, DbError> {
+    let kept = || current.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+    if !fresh
+        && let Some((at, tables)) = &*kept()
+        && at.elapsed() < CATALOG_AGE
+    {
+        return Ok(Arc::clone(tables));
+    }
     match current.db.browse.call(Command::Tables, BROWSE_TIMEOUT).await? {
-        Output::Tables(tables) => Ok(tables),
+        Output::Tables(tables) => {
+            let tables = Arc::new(tables);
+            *kept() = Some((Instant::now(), Arc::clone(&tables)));
+            Ok(tables)
+        }
         _ => Err(DbError::Internal),
     }
 }
 
+#[derive(Deserialize)]
+struct ViewForm {
+    path: String,
+    query: String,
+}
+
+async fn make_view(State(app): Shared, Form(form): Form<ViewForm>) -> Response {
+    if !form.path.starts_with("/t/") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    app.view_url(&form.path, form.query).into_response()
+}
+
 async fn home(State(app): Shared) -> Response {
     let current = app.current();
-    match catalog(&current).await {
+    match catalog(&current, true).await {
         Ok(tables) => {
             page(StatusCode::OK, &HomePage { nav: app.nav(&current, &tables, None), error: None })
         }
@@ -149,8 +207,9 @@ async fn home(State(app): Shared) -> Response {
 
 async fn sql_page(State(app): Shared) -> Response {
     let current = app.current();
-    let tables = catalog(&current).await.unwrap_or_default();
-    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None) })
+    let tables = catalog(&current, false).await.unwrap_or_default();
+    let history = app.sources.history.of(&current.name);
+    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history })
 }
 
 /// `c`, `o`, `v` 가 필터 한 줄, `a` 가 이어 읽을 키 하나다. 모두 되풀이될 수 있다.
@@ -217,22 +276,37 @@ async fn table(
     RawQuery(query): RawQuery,
 ) -> Response {
     let current = app.current();
-    let tables = match catalog(&current).await {
+    let wanted = TableRef { schema, name };
+    let mut found = catalog(&current, false).await;
+    if found.as_ref().is_ok_and(|tables| tables.iter().all(|t| t.table != wanted)) {
+        found = catalog(&current, true).await;
+    }
+    let tables = match found {
         Ok(tables) => tables,
         Err(e) => {
             let view = HomePage { nav: app.nav(&current, &[], None), error: Some(e.to_string()) };
             return page(status(&e), &view);
         }
     };
-    let wanted = TableRef { schema, name };
     let nav = app.nav(&current, &tables, Some(&wanted));
     let Some(info) = tables.iter().find(|t| t.table == wanted) else {
         let view = HomePage { nav, error: Some("테이블을 찾을 수 없습니다".into()) };
         return page(StatusCode::NOT_FOUND, &view);
     };
-    let (rows, after) = read_query(query.as_deref().unwrap_or_default());
-    let mut view = TablePage::new(nav, info, rows, !after.is_empty());
+    let id = query.as_deref().and_then(|q| q.strip_prefix("q="));
+    let known = id.map(|id| app.view_query(&view::path(&wanted), id));
+    let (rows, after) = read_query(known.as_ref().and_then(|q| q.as_deref()).unwrap_or_default());
+    let continued = !after.is_empty();
+    let mut view = TablePage::new(nav, info, rows);
+    if continued {
+        view.first = Some(app.view_url(&view.path, view.query(&[])));
+    }
     let result = async {
+        if known == Some(None) {
+            return Err(DbError::InvalidRequest(
+                "예전에 만든 주소라 필터를 알 수 없습니다. 다시 거세요".into(),
+            ));
+        }
         let request = browse_request(info, &view.filters, &after)?;
         let query = browse_sql(info, &request)?;
         view.sql = query.text;
@@ -246,6 +320,8 @@ async fn table(
     match result {
         Ok(result) => {
             view.set_page(&result);
+            view.next =
+                result.next_cursor().map(|after| app.view_url(&view.path, view.query(&after)));
             page(StatusCode::OK, &view)
         }
         Err(e) => {
@@ -264,6 +340,9 @@ struct RunForm {
     op: String,
     max_rows: usize,
     timeout_s: u64,
+    /// 실행하지 않고 실행 계획만 본다.
+    #[serde(default)]
+    explain: bool,
 }
 
 /// 응답을 보내거나 브라우저가 연결을 끊으면 취소 목록에서 지운다.
@@ -294,7 +373,9 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
         if running.contains_key(&form.op) {
             return Err(DbError::InvalidRequest("이미 실행 중인 요청입니다".into()));
         }
-        let command = Command::Sql { text: form.sql, limits };
+        app.sources.history.add(&current.name, &form.sql);
+        let text = if form.explain { format!("EXPLAIN {}", form.sql) } else { form.sql };
+        let command = Command::Sql { text, limits };
         let pending = current.db.sql.start(command, Duration::from_secs(form.timeout_s))?;
         running.insert(form.op.clone(), pending.cancel_handle());
         (pending, Registered { app, op: form.op })
@@ -310,6 +391,11 @@ async fn run_sql(State(app): Shared, Form(form): Form<RunForm>) -> Response {
         Ok(grid) => page(StatusCode::OK, &SqlResult { grid: Some(grid), error: None }),
         Err(e) => page(status(&e), &SqlResult { grid: None, error: Some(e.to_string()) }),
     }
+}
+
+async fn clear_history(State(app): Shared) -> StatusCode {
+    app.sources.history.clear(&app.current().name);
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
