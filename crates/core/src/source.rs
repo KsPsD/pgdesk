@@ -115,6 +115,8 @@ pub trait DataSource: Send + 'static {
         limits: Limits,
         ctx: &OpContext,
     ) -> Result<SqlOutcome, DbError>;
+    /// 계정에 쓰기나 관리 권한이 있는지. 화면의 경고에 쓴다.
+    fn can_write(&mut self, ctx: &OpContext) -> Result<bool, DbError>;
 }
 
 impl DataSource for Box<dyn DataSource> {
@@ -131,5 +133,8 @@ impl DataSource for Box<dyn DataSource> {
         ctx: &OpContext,
     ) -> Result<SqlOutcome, DbError> {
         (**self).run_read_only(sql, limits, ctx)
+    }
+    fn can_write(&mut self, ctx: &OpContext) -> Result<bool, DbError> {
+        (**self).can_write(ctx)
     }
 }

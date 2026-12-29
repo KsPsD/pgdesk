@@ -2374,6 +2374,7 @@ dependencies = [
 name = "pgdesk-core"
 version = "0.0.1"
 dependencies = [
+ "serde_json",
  "tokio",
 ]
 

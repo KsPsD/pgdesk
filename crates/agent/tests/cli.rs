@@ -102,3 +102,11 @@ fn ctrl_c_cancels_the_running_query() {
     assert_eq!((status, out["error"]["code"].as_str()), (5, Some("cancelled")));
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn one_connection_and_all_connections_cannot_be_asked_together() {
+    for args in [["--connection", "x", "mcp", "--all"], ["mcp", "--all", "--connection", "x"]] {
+        let (code, refused) = run(&args, "");
+        assert_eq!((code, &refused["error"]["code"]), (2, &json!("invalid_request")), "{args:?}");
+    }
+}

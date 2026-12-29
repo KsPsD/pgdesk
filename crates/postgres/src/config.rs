@@ -21,7 +21,7 @@ pub enum Tls {
 }
 
 /// 비밀번호를 적는 자리는 일부러 없다. 비밀번호를 출력하는 명령만 적는다.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
     pub host: String,
@@ -43,9 +43,15 @@ pub struct Connection {
     /// 프로덕션. 쓰기 권한이 있는 계정을 거부하고 한도를 줄인다.
     #[serde(default)]
     pub production: bool,
-    /// 프로덕션을 CLI 와 MCP 에도 연다. 읽은 데이터가 모델로 넘어갈 수 있다.
+    /// 프로덕션이거나 쓰기 권한이 있는 계정이어도 CLI 와 MCP 에 연다. 읽은 데이터가 모델로 넘어갈 수 있다.
     #[serde(default)]
     pub agents: bool,
+    /// 연결하지 못했을 때 화면에 덧붙일 말. 무엇을 켜야 하는지 적어 둔다.
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// 쓰기 권한이 있는 계정을 거부한다. 설정이 아니라 여는 쪽이 정한다.
+    #[serde(skip)]
+    pub reader_only: bool,
     /// 셸을 거치지 않고 실행한다.
     #[serde(default)]
     pub password_command: Option<Vec<String>>,
@@ -77,20 +83,24 @@ impl Connection {
         all.into_iter().map(|(name, flag)| (name, flag.production)).collect()
     }
 
-    pub fn for_agents(&self) -> Result<(), DbError> {
+    /// CLI 와 MCP 가 쓸 연결.
+    pub fn for_agents(mut self) -> Result<Self, DbError> {
         if self.production && !self.agents {
             return Err(invalid("프로덕션 연결은 CLI 와 MCP 에서 막혀 있습니다. 화면에서 여세요"));
         }
-        Ok(())
+        self.reader_only = !self.agents;
+        Ok(self)
+    }
+
+    /// 설정과 기록을 두는 폴더.
+    pub fn folder() -> Option<PathBuf> {
+        Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/pgdesk"))
     }
 
     fn read() -> Result<String, DbError> {
         let path = std::env::var_os("PGDESK_CONFIG")
             .map(PathBuf::from)
-            .or_else(|| {
-                let home = std::env::var_os("HOME")?;
-                Some(PathBuf::from(home).join(".config/pgdesk/connections.json"))
-            })
+            .or_else(|| Some(Self::folder()?.join("connections.json")))
             .ok_or_else(|| invalid("HOME 이 없어 연결 설정을 찾지 못했습니다"))?;
         std::fs::read_to_string(path)
             .map_err(|_| invalid("연결 설정 ~/.config/pgdesk/connections.json 을 읽지 못했습니다"))
@@ -225,9 +235,9 @@ mod tests {
         let with = |rest| {
             parse(&format!(r#""host":"h","dbname":"d","user":"u"{rest}"#)).unwrap().for_agents()
         };
-        assert!(with("").is_ok());
+        assert!(with("").unwrap().reader_only);
         assert!(with(r#","production":true"#).is_err());
-        assert!(with(r#","production":true,"agents":true"#).is_ok());
+        assert!(!with(r#","production":true,"agents":true"#).unwrap().reader_only);
     }
 
     #[tokio::test]

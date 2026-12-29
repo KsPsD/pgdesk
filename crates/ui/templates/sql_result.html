@@ -1,3 +1,4 @@
+{% match ask %}{% when Some with (ask) %}<div class="warn" role="status">{{ ask.0 }} 프로덕션이라 아직 실행하지 않았습니다. <button form="sql-form" name="force" value="{{ ask.1 }}">그래도 실행</button></div>{% when None %}{% endmatch %}
 {% match error %}{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
 {% match grid %}{% when Some with (grid) %}
 <div class="bar"><span>{{ grid.rows.len() }}행</span>{% match grid.stop %}{% when Some with (note) %}<span class="warn">{{ note }}</span>{% when None %}{% endmatch %}</div>

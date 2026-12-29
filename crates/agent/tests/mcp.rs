@@ -12,8 +12,19 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
+        Self::with(&["mcp"])
+    }
+
+    fn with(args: &[&str]) -> Self {
+        Self::configured(args, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/connections.json"))
+    }
+
+    fn configured(args: &[&str], config: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pgdesk"))
-            .arg("mcp")
+            .args(args)
+            .env("PGDESK_CONFIG", config)
+            // 시험이 진짜 기록에 남지 않게 한다.
+            .env("HOME", "/nonexistent")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -68,7 +79,7 @@ fn handshake_and_tool_list() {
     server.request(3, "tools/list", json!({}));
     let list = server.recv();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"] == true));
 }
 
@@ -131,4 +142,78 @@ fn closing_input_stops_the_server_even_while_a_query_runs() {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("서버가 끝나지 않았다");
+}
+
+#[test]
+fn one_server_can_offer_every_connection_open_to_agents() {
+    let mut server = Server::with(&["mcp", "--all"]);
+    server.request(1, "tools/list", json!({}));
+    let list = server.recv();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    assert!(tools[1..].iter().all(|t| t["inputSchema"]["required"][0] == "connection"));
+
+    server.call(2, "list_connections", json!({}));
+    let listed = body(&server.recv())["data"]["connections"].to_string();
+    assert!(listed.contains("dev") && listed.contains("opened") && !listed.contains("closed"));
+
+    server.call(3, "search_schema", json!({ "connection": "demo", "text": "ORDER" }));
+    let found = body(&server.recv());
+    assert_eq!(found["source"], "demo");
+    assert_eq!(found["data"]["matches"][0]["table"], "order_items");
+    assert_eq!(found["data"]["matches"][0]["matched_columns"], json!(["order_id"]));
+
+    server.call(4, "list_tables", json!({}));
+    assert_eq!(body(&server.recv())["error"]["code"], "invalid_request");
+    server.call(5, "list_tables", json!({ "connection": "closed" }));
+    assert!(body(&server.recv())["error"]["message"].as_str().unwrap().contains("프로덕션"));
+    server.call(6, "compare_schemas", json!({ "connection": "demo", "other": "demo" }));
+    assert_eq!(body(&server.recv())["data"]["total"], 0);
+}
+
+#[test]
+fn sorted_pages_continue_through_nulls_and_relations_go_both_ways() {
+    let mut server = Server::start();
+    let mut after = Json::Null;
+    let mut ids = Vec::new();
+    loop {
+        let sort = json!({ "column": "city", "desc": true });
+        let mut args =
+            json!({ "schema": "demo", "table": "customers", "sort": sort, "max_rows": 1000 });
+        if !after.is_null() {
+            args["after"] = after;
+        }
+        server.call(1, "browse_table", args);
+        let page = body(&server.recv());
+        ids.extend(page["data"]["rows"].as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()));
+        after = page["data"]["next_after"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=2_500).collect::<Vec<_>>());
+
+    server.call(2, "describe_table", json!({ "schema": "demo", "table": "customers" }));
+    assert_eq!(body(&server.recv())["data"]["referenced_by"][0]["table"], "order_items");
+}
+
+#[test]
+fn closing_a_connection_in_the_settings_applies_to_a_running_server() {
+    let config = std::env::temp_dir().join(format!("pgdesk-hub-{}.json", std::process::id()));
+    let write = |rest: &str| {
+        let text = format!(
+            r#"{{"x":{{"host":"127.0.0.1","port":1,"dbname":"d","user":"u","tls":"disable"{rest}}}}}"#
+        );
+        std::fs::write(&config, text).unwrap();
+    };
+    write("");
+    let mut server = Server::configured(&["mcp", "--all"], config.to_str().unwrap());
+    server.call(1, "list_tables", json!({ "connection": "x" }));
+    assert_eq!(body(&server.recv())["error"]["code"], "connect_failed");
+    write(r#","production":true"#);
+    server.call(2, "list_tables", json!({ "connection": "x" }));
+    let closed = body(&server.recv());
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(closed["error"]["code"], "invalid_request");
 }

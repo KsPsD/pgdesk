@@ -415,3 +415,38 @@ async fn catalog_knows_sizes_indexes_and_foreign_keys() {
     assert!(links.contains(&link(&["person_id"], "people", &["id"])));
     assert!(links.contains(&link(&["n", "at"], "by_time", &["n", "at"])));
 }
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
+async fn agents_get_only_accounts_that_cannot_write_and_the_screen_can_warn() {
+    let agent = |user, password| client_for(connection(user, password).for_agents().unwrap());
+    let refused = agent("reader", "reader-pw").call(Command::Tables, TIMEOUT).await;
+    assert!(matches!(refused, Err(DbError::Connect(m)) if m.contains("CLI")));
+    assert!(!tables(&agent("viewer", "viewer-pw")).await.is_empty());
+    let mut opened = connection("reader", "reader-pw");
+    opened.agents = true;
+    assert!(!tables(&client_for(opened.for_agents().unwrap())).await.is_empty());
+
+    for (user, password, can) in [("reader", "reader-pw", true), ("viewer", "viewer-pw", false)] {
+        let client = client_for(connection(user, password));
+        assert_eq!(client.call(Command::CanWrite, TIMEOUT).await, Ok(Output::CanWrite(can)));
+    }
+}
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
+async fn plans_can_be_read_as_json_without_running_the_query() {
+    let limits = Limits { max_rows: 1, ..LIMITS };
+    let client = client();
+    let plan =
+        sql_with(&client, "EXPLAIN (FORMAT JSON) SELECT pg_sleep(100) FROM app.people", limits);
+    let Value::Text(plan) = &plan.await.unwrap().rows[0][0] else {
+        panic!("글자가 필요하다")
+    };
+    assert!(plan.contains("\"Total Cost\"") && plan.contains("\"Plan Rows\""));
+    let parallel = sql(&client, "SHOW max_parallel_workers_per_gather").await.unwrap();
+    assert_eq!(parallel.rows, [[txt("0")]], "계획과 실제 실행이 같아야 한다");
+    // 괄호가 있으면 ANALYZE 를 덧붙여 실행시킬 수 없다.
+    let analyze = sql_with(&client, "EXPLAIN (FORMAT JSON) ANALYZE SELECT 1", limits).await;
+    assert!(matches!(analyze, Err(DbError::Server { sqlstate, .. }) if sqlstate == "42601"));
+}

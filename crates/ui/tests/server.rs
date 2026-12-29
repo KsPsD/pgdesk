@@ -11,6 +11,10 @@ use tokio::time::{sleep, timeout};
 const TOKEN: &str = "test-token";
 
 async fn start() -> u16 {
+    start_with(|_| ()).await
+}
+
+async fn start_with(chosen: impl Fn(&str) + Send + Sync + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let sources = Sources {
@@ -23,6 +27,8 @@ async fn start() -> u16 {
             }),
             _ => Err(DbError::InvalidRequest("그 이름의 연결 설정이 없습니다".into())),
         }),
+        hint: Box::new(|name| Some(format!("{name} 터널을 켜세요"))),
+        chosen: Box::new(chosen),
         folder: None,
     };
     let app = pgdesk_ui::app(sources, "demo".into(), port, TOKEN.into()).unwrap();
@@ -287,4 +293,93 @@ async fn saved_queries_are_listed_escaped_and_belong_to_each_source() {
     assert_eq!(post(port, "/source", "source=demo").await.0, 204);
     let (code, list) = post(port, "/sql/saved/delete", "source=demo&name=%3Cb%3E").await;
     assert!(code == 200 && !list.contains("data-name"));
+}
+
+fn live_body(sql: &str, rest: &str) -> String {
+    format!("source=live&sql={sql}&op=a&max_rows=100&timeout_s=10{rest}")
+}
+
+#[tokio::test]
+async fn costly_sql_on_production_is_asked_first_and_only_that_sql_is_let_through() {
+    let port = start().await;
+    assert!(post(port, "/sql/run", &run_body("demo+big", "a")).await.1.contains("100행"));
+    assert_eq!(post(port, "/source", "source=live").await.0, 204);
+    let run = async |body: String| post(port, "/sql/run", &body).await.1;
+
+    assert!(run(live_body("select+1", "")).await.contains("1행"));
+    let asked = run(live_body("demo+big", "")).await;
+    assert!(asked.contains("아직 실행하지 않았습니다") && asked.contains("customers 테이블"));
+    assert!(asked.contains("name=\"force\" value=\"100\ndemo big\"") && !asked.contains("100행"));
+    assert!(run(live_body("demo+big", "&force=100%0Ademo+big")).await.contains("100행"));
+    // 물은 뒤에 SQL 을 고쳤으면 다시 묻는다.
+    assert!(run(live_body("demo+big", "&force=100%0Aselect+1")).await.contains("아직 실행하지"));
+    // 100행으로 확인받고 더 읽으려 해도 다시 묻는다.
+    let more = live_body("demo+big", "&force=100%0Ademo+big").replace("rows=100", "rows=500");
+    assert!(run(more).await.contains("아직 실행하지"));
+    // 계획을 잠깐 못 만든 것이면 실행하지 않고 오류를 알린다.
+    let busy = run(live_body("demo+busy", "")).await;
+    assert!(busy.contains("55P03") && !busy.contains("1행"));
+    // 계획을 만들 수 없는 문장도 묻는다.
+    assert!(run(live_body("demo+error", "")).await.contains("비용을 알 수 없는"));
+}
+
+#[tokio::test]
+async fn cancelling_during_the_cost_check_never_starts_the_query() {
+    let port = start().await;
+    assert_eq!(post(port, "/source", "source=live").await.0, 204);
+    let slow = open(port, "POST /sql/run", &signed_in(port), &live_body("demo+slow", "")).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(post(port, "/sql/cancel", "op=a").await.0, 202);
+    let started = Instant::now();
+    assert!(finish(slow).await.1.contains("취소했습니다"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn only_connections_picked_on_screen_are_remembered() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    let port = start_with(move |name| log.lock().unwrap().push(name.to_owned())).await;
+    assert!(get(port, "/compare?with=other").await.1.contains("차이가 없습니다"));
+    for name in ["live", "other"] {
+        assert_eq!(post(port, "/source", &format!("source={name}")).await.0, 204);
+    }
+    assert_eq!(*seen.lock().unwrap(), ["other"]);
+    // 다른 탭에서 바꾼 뒤에는 처음 보던 연결인 척 비교하지 않는다.
+    let (_, stale) = view(port, "/row/demo/customers", "c=id&o=eq&v=1&f=demo&w=other").await;
+    assert!(stale.contains("다른 탭에서 연결을 바꿨습니다") && !stale.contains("모든 값이"));
+}
+
+#[tokio::test]
+async fn schemas_and_rows_are_compared_between_connections() {
+    let port = start().await;
+    let (_, page) = get(port, "/compare").await;
+    assert!(page.contains("<option value=\"live\"") && !page.contains("차이가 없습니다"));
+    assert!(get(port, "/compare?with=other").await.1.contains("차이가 없습니다"));
+    assert!(get(port, "/compare?with=nope").await.1.contains("그 이름의 연결 설정이 없습니다"));
+
+    let row = "/row/demo/customers";
+    let (_, same) = view(port, row, "c=id&o=eq&v=1&f=demo&w=other").await;
+    assert!(same.contains("모든 값이 같습니다") && same.contains("title=\"고객-0001\""));
+    // 한쪽이라도 프로덕션이면 가린다.
+    let (_, covered) = view(port, row, "c=id&o=eq&v=1&f=demo&w=live").await;
+    assert!(covered.contains("data-value=\"고객-0001\">•••") && !covered.contains(">고객-0001"));
+    let (_, missing) = view(port, row, "c=id&o=eq&v=9999&f=demo&w=other").await;
+    assert!(missing.contains("두 연결 모두"));
+    // 키가 아닌 조건으로는 읽지 않는다.
+    let (_, wrong) = view(port, row, "c=name&o=eq&v=x&f=demo&w=other").await;
+    assert!(wrong.contains("키가 다릅니다"));
+    let (_, other) = view(port, row, "c=id&o=gt&v=1&f=demo&w=other").await;
+    assert!(other.contains("키가 다릅니다"));
+    assert!(get(port, "/row/demo/customers?q=99").await.1.contains("예전에 만든 주소"));
+}
+
+#[tokio::test]
+async fn connection_errors_carry_the_hint_but_other_errors_do_not() {
+    let port = start().await;
+    let (_, lost) = post(port, "/sql/run", &run_body("demo+lost", "a")).await;
+    assert!(lost.contains("demo 터널을 켜세요"));
+    let (_, error) = post(port, "/sql/run", &run_body("demo+error", "b")).await;
+    assert!(!error.contains("터널을 켜세요"));
+    assert_eq!(get(port, "/agents").await.0, 200);
 }

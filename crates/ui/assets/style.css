@@ -52,3 +52,7 @@ h1 small { color: var(--dim); font-size: .85rem; font-weight: 400; }
 #find { position: fixed; top: .75rem; right: 1.25rem; z-index: 1; display: flex; gap: .5rem; align-items: center; padding: .4rem .6rem; background: var(--side); border: 1px solid var(--line); border-radius: 6px; } #find output { min-width: 3.5rem; color: var(--dim); }
 td.found { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--side); scroll-margin: 4rem; }
 #saved h2 { font-size: .9rem; margin: 0 0 .25rem; } #saved ul { list-style: none; margin: 0; padding: 0; max-height: 14rem; overflow: auto; } #saved li { display: flex; gap: .4rem; } #saved .load { flex: 1; min-width: 0; text-align: left; border: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #saved .load:hover { background: var(--side); } #saved code { color: var(--dim); } #saved .delete { border: 0; }
+/* 비교, 에이전트 기록 */
+.plain td { white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; } .plain tbody th { position: static; } .differs td { background: var(--side); }
+.scroll { overflow: auto; } .scroll .grid { max-height: none; margin-bottom: .75rem; }
+aside .warn { font-size: .8rem; margin: 0 .5rem .5rem; } .sql-link + .sql-link { margin-top: -.5rem; }

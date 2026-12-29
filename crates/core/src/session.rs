@@ -14,6 +14,7 @@ pub enum Command {
     Tables,
     Browse(BrowseRequest),
     Sql { text: String, limits: Limits },
+    CanWrite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,7 @@ pub enum Output {
     Tables(Vec<TableInfo>),
     Page(Page),
     Sql(SqlOutcome),
+    CanWrite(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +117,7 @@ fn run(
     ctx.check()?;
     match command {
         Command::Tables => source.tables(ctx).map(Output::Tables),
+        Command::CanWrite => source.can_write(ctx).map(Output::CanWrite),
         Command::Browse(request) => source.browse(request, ctx).map(Output::Page),
         Command::Sql { text, limits } => {
             limits.validate()?;

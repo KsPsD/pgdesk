@@ -173,8 +173,27 @@ impl DataSource for FakeSource {
         let server = |sqlstate: &str, message: &str| {
             Err(DbError::Server { sqlstate: sqlstate.into(), message: message.into() })
         };
+        // 실행 계획은 `demo big` 만 비싸다.
+        if let Some(asked) = sql.strip_prefix("EXPLAIN (FORMAT JSON) ") {
+            let cost = match asked {
+                "demo big" => 5_000_000,
+                "select 1" => 1,
+                "demo slow" => {
+                    // 취소가 닿기 전에 끝난 계획.
+                    sleep(Duration::from_millis(400));
+                    1
+                }
+                "demo busy" => return server("55P03", "모의 잠금 대기 초과"),
+                _ => return server("42601", "모의 문법 오류"),
+            };
+            let plan = format!(
+                r#"[{{"Plan":{{"Node Type":"Seq Scan","Relation Name":"customers","Startup Cost":{cost},"Total Cost":{cost},"Plan Rows":1}}}}]"#
+            );
+            let columns = vec![column("QUERY PLAN", ColumnType::Text, false)];
+            return Ok(SqlOutcome { columns, rows: vec![vec![Value::Text(plan)]], stop: None });
+        }
         let count = match sql.trim().trim_end_matches(';').trim_end() {
-            "select 1" => 1,
+            "select 1" | "demo busy" => 1,
             "demo big" => 5_000,
             "demo slow" => loop {
                 ctx.check()?;
@@ -198,5 +217,9 @@ impl DataSource for FakeSource {
         }
         let (rows, stop) = buffer.finish();
         Ok(SqlOutcome { columns: vec![column("value", ColumnType::Int8, false)], rows, stop })
+    }
+
+    fn can_write(&mut self, _ctx: &OpContext) -> Result<bool, DbError> {
+        Ok(false)
     }
 }

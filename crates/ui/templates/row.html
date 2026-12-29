@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block title %}{{ name }} 행 비교 · pgdesk{% endblock %}
+{% block main %}
+<h1>{{ name }} <small>행 비교</small></h1>
+<p><a href="{{ back }}">테이블로</a></p>
+{% match error %}{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
+{% if !cells.is_empty() %}
+<p>{{ note }} <span class="hint">글자로 비교하므로 두 DB 의 시간대가 다르면 같은 시각도 다르게 나옵니다.</span></p>
+<div class="grid plain" tabindex="0" role="region" aria-label="행 비교"><table>
+<thead><tr><th scope="col">컬럼</th><th scope="col">{{ nav.source }}</th><th scope="col">{{ with }}</th></tr></thead>
+<tbody>{% for c in cells %}<tr{% if c.differs %} class="differs"{% endif %}><th scope="row">{{ c.name }}{% if c.differs %} <span class="key">다름</span>{% endif %}</th>{% for side in c.sides %}{% match side %}{% when Some with (v) %}<td class="{{ v.class }}"{% if c.masked && v.class != "null" %} data-value="{{ v.text }}">•••{% else %} title="{{ v.text }}">{{ v.text }}{% endif %}</td>{% when None %}<td class="null">없음</td>{% endmatch %}{% endfor %}</tr>
+{% endfor %}</tbody></table></div>
+{% endif %}
+{% endblock %}

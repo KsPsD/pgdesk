@@ -5,7 +5,6 @@ use axum::Router;
 use pgdesk_core::Client;
 use pgdesk_postgres::Connection;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use tokio::net::TcpListener;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -17,7 +16,7 @@ pub struct Server {
     router: Router,
 }
 
-/// `port` 가 0 이면 빈 포트를 쓴다. `chosen` 은 프로덕션이 아닌 연결을 열 때마다 이름을 받는다.
+/// `port` 가 0 이면 빈 포트를 쓴다. `chosen` 은 프로덕션이 아닌 연결을 화면에서 고를 때마다 이름을 받는다.
 pub async fn bind(
     connection: Option<&str>,
     port: u16,
@@ -33,15 +32,14 @@ pub async fn bind(
     let url = format!("http://127.0.0.1:{port}/?token={token}");
     let sources = Sources {
         names: Box::new(Connection::names),
-        open: Box::new(move |name| {
+        open: Box::new(|name| {
             let production = name != "demo" && Connection::load(name)?.production;
             let (_, open) = pgdesk_postgres::open((name != "demo").then_some(name))?;
-            if !production {
-                chosen(name);
-            }
             Ok(Database { browse: Client::new(open.clone()), sql: Client::new(open), production })
         }),
-        folder: std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/pgdesk")),
+        hint: Box::new(|name| Connection::load(name).ok()?.hint),
+        chosen: Box::new(chosen),
+        folder: Connection::folder(),
     };
     Ok(Server { url, listener, router: app(sources, name, port, token)? })
 }

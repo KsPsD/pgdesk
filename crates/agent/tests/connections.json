@@ -1,0 +1,5 @@
+{
+  "dev": { "host": "db.invalid", "dbname": "d", "user": "u" },
+  "closed": { "host": "db.invalid", "dbname": "d", "user": "u", "production": true },
+  "opened": { "host": "db.invalid", "dbname": "d", "user": "u", "production": true, "agents": true }
+}

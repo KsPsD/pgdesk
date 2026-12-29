@@ -137,7 +137,7 @@ const pretty = (text) => {
   }
 };
 // 가린 셀은 title 이 없다.
-const full = (td) => td.dataset.value ?? td.title;
+const full = (td) => td.dataset.value ?? td.getAttribute("title") ?? td.textContent;
 // 이 행에서 외래 키로 이어진 곳. 값이 하나라도 NULL 이면 이어지지 않는다.
 const linksOf = (td) => {
   const heads = [...td.closest("table").tHead.rows[0].cells];
@@ -150,6 +150,28 @@ const linksOf = (td) => {
       open: () => openView(link.path, link.pairs.flatMap(([from, to]) => [["c", to], ["o", "eq"], ["v", full(value(from))]])),
     }));
 };
+// 테이블 화면에서 키를 아는 행만 다른 연결과 견줄 수 있다.
+const rowCompare = (td) => {
+  const keys = [...td.closest("table").tHead.rows[0].cells].filter((th) => "key" in th.dataset);
+  if (!filters || !keys.length) return [];
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "이 행을 비교할 연결");
+  select.append(new Option("이 행을 다른 연결과 비교…", ""));
+  const sources = [...$("#source").options];
+  for (const { value, text, defaultSelected } of sources) if (!defaultSelected) select.append(new Option(text, value));
+  select.addEventListener("change", () => {
+    if (!select.value) return;
+    const key = keys.flatMap((th) => [["c", th.dataset.name], ["o", "eq"], ["v", full(td.parentElement.cells[th.cellIndex])]]);
+    openView(filters.getAttribute("action").replace("/t/", "/row/"), [...key, ["f", sources.find((o) => o.defaultSelected).value], ["w", select.value]]);
+  });
+  return [select];
+};
+$("#clear-agents")?.addEventListener("click", async () => {
+  if ((await fetch("/agents/clear", { method: "POST" })).ok) location.reload();
+});
+for (const time of document.querySelectorAll("time[data-at]")) {
+  time.textContent = new Date(time.dataset.at * 1000).toLocaleString("ko");
+}
 const csv = (table) => {
   const quote = (text) => `"${text.replaceAll('"', '""')}"`;
   const shown = (cells) => [...cells].filter((c) => !c.hidden);
@@ -167,7 +189,9 @@ document.addEventListener("click", (event) => {
   if (target) {
     target.open();
   } else if (td && getSelection().isCollapsed) {
-    cell.querySelector("strong").textContent = td.closest("table").tHead.rows[0].cells[td.cellIndex].dataset.name;
+    const heads = td.closest("table").tHead.rows[0].cells;
+    // 비교 화면에서는 줄의 머리가 컬럼 이름이다.
+    cell.querySelector("strong").textContent = heads[td.cellIndex].dataset.name ?? heads[td.cellIndex].textContent;
     cell.querySelector("pre").textContent = pretty(full(td));
     $("#cell-links").replaceChildren(
       ...linksOf(td).map((link) => {
@@ -177,6 +201,7 @@ document.addEventListener("click", (event) => {
         button.addEventListener("click", link.open);
         return button;
       }),
+      ...rowCompare(td),
     );
     cell.showModal();
   } else if (event.target === cell || event.target.closest("#cell .close")) {

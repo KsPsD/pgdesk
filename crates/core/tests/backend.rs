@@ -220,6 +220,9 @@ impl DataSource for PanicSource {
     fn run_read_only(&mut self, _: &str, _: Limits, _: &OpContext) -> Result<SqlOutcome, DbError> {
         unreachable!()
     }
+    fn can_write(&mut self, _: &OpContext) -> Result<bool, DbError> {
+        panic!("모의 패닉")
+    }
 }
 
 #[test]

@@ -21,11 +21,15 @@ pub fn open(
         }
         Some(name) => Some(Connection::load(name)?),
     };
-    let label = name.unwrap_or("demo").to_owned();
-    Ok((label, move || -> Box<dyn DataSource> {
-        match &connection {
-            Some(connection) => Box::new(PgSource::new(connection.clone())),
-            None => Box::new(FakeSource::default()),
-        }
-    }))
+    Ok((name.unwrap_or("demo").to_owned(), source(connection)))
+}
+
+/// 연결이 없으면 모의 데이터다.
+pub fn source(
+    connection: Option<Connection>,
+) -> impl Fn() -> Box<dyn DataSource> + Clone + Send + Sync + 'static {
+    move || match &connection {
+        Some(connection) => Box::new(PgSource::new(connection.clone())),
+        None => Box::new(FakeSource::default()),
+    }
 }

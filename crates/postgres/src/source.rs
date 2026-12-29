@@ -98,7 +98,7 @@ SELECT EXISTS (
       AND (r.rolsuper OR r.rolname IN ('pg_execute_server_program', 'pg_write_server_files'))
 )";
 
-/// 프로덕션에서 거부할 계정. 읽기 전용 트랜잭션에만 기대지 않는다.
+/// 프로덕션과 에이전트에서 거부할 계정. 읽기 전용 트랜잭션에만 기대지 않는다.
 /// 확장이 모두에게 열어 둔 테이블(`pg_cron` 등)은 세지 않는다.
 const CAN_WRITE: &str = "
 SELECT EXISTS (
@@ -311,13 +311,15 @@ async fn connect(connection: &Connection) -> Result<Live, DbError> {
             "슈퍼유저나 서버 파일·프로그램 권한이 있는 계정은 쓸 수 없습니다. 읽기 전용 계정을 만드세요",
         ));
     }
-    if connection.production {
+    if connection.production || connection.reader_only {
         let can_write: bool =
             client.query_one(CAN_WRITE, &[]).await.map_err(failed)?.try_get(0).map_err(failed)?;
         if can_write {
-            return Err(DbError::Connect(
-                "프로덕션에는 쓰기나 관리 권한이 없는 계정만 쓸 수 있습니다",
-            ));
+            return Err(DbError::Connect(if connection.production {
+                "프로덕션에는 쓰기나 관리 권한이 없는 계정만 쓸 수 있습니다"
+            } else {
+                "CLI 와 MCP 에는 쓰기나 관리 권한이 없는 계정만 쓸 수 있습니다. 그래도 열려면 설정에 agents 를 켜세요"
+            }));
         }
     }
     Ok(Live { client, tls, _ssh: ssh })
@@ -356,7 +358,11 @@ async fn read_only<T>(
     let tx = client.build_transaction().read_only(true).start().await.map_err(failed)?;
     // 이 프로그램이 죽어도 서버의 쿼리는 끝난다. 평소에는 `expired` 가 먼저 멈춘다.
     let backstop = ctx.remaining().as_millis() + 1_000;
-    tx.batch_execute(&format!("SET LOCAL statement_timeout = {backstop}")).await.map_err(failed)?;
+    // 나눠 받는 조회는 어차피 병렬로 돌지 않는다. 실행 계획의 비용도 그대로 나오게 한다.
+    let limits = format!(
+        "SET LOCAL statement_timeout = {backstop}; SET LOCAL max_parallel_workers_per_gather = 0"
+    );
+    tx.batch_execute(&limits).await.map_err(failed)?;
     let value = work(&tx).await?;
     tx.rollback().await.map_err(failed)?;
     Ok(value)
@@ -454,14 +460,17 @@ async fn details(tx: &Transaction<'_>, tables: &mut [TableInfo]) -> Result<(), D
             name: row.try_get(at + 1).map_err(failed)?,
         })
     };
-    for row in tx.query(DETAILS, &[]).await.map_err(failed)? {
+    // 둘 다 읽은 뒤에 채운다. 하나만 있으면 없는 것과 못 읽은 것을 구분할 수 없다.
+    let details = tx.query(DETAILS, &[]).await.map_err(failed)?;
+    let links = tx.query(LINKS, &[]).await.map_err(failed)?;
+    for row in details {
         if let Some(info) = found.get_mut(&named(&row, 0)?) {
             let rows: Option<f64> = row.try_get(2).map_err(failed)?;
             info.rows = rows.map(|n| n as i64);
             info.indexed = row.try_get(3).map_err(failed)?;
         }
     }
-    for row in tx.query(LINKS, &[]).await.map_err(failed)? {
+    for row in links {
         if let Some(info) = found.get_mut(&named(&row, 0)?) {
             info.links.push(Link {
                 to: named(&row, 2)?,
@@ -622,6 +631,12 @@ impl DataSource for PgSource {
                 read_cursor(tx, sql, &kinds, limits).await?
             };
             Ok(SqlOutcome { columns, rows, stop })
+        })
+    }
+
+    fn can_write(&mut self, ctx: &OpContext) -> Result<bool, DbError> {
+        self.run(ctx, async |tx| {
+            tx.query_one(CAN_WRITE, &[]).await.map_err(failed)?.try_get(0).map_err(failed)
         })
     }
 }

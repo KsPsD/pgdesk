@@ -1,6 +1,8 @@
-use crate::privacy::is_private;
+use crate::questions::Question;
 use askama::Template;
-use pgdesk_core::{Column, Page, Sort, Stop, TableInfo, TableRef, Value};
+use pgdesk_core::{
+    Column, Page, Side, Sort, Stop, TableDiff, TableInfo, TableRef, Value, is_private,
+};
 use serde_json::json;
 
 const OPS: [(&str, &str); 7] = [
@@ -36,6 +38,8 @@ pub struct Nav {
     pub sources: Vec<(String, String, bool)>,
     pub demo: bool,
     pub production: bool,
+    /// 테스트 연결인데 쓰기 권한이 있는 계정.
+    pub writable: bool,
     pub schemas: Vec<(String, Vec<NavTable>)>,
 }
 
@@ -83,7 +87,14 @@ impl Nav {
                 _ => schemas.push((table.schema.clone(), vec![item])),
             }
         }
-        Self { source: source.into(), sources, demo: source == "demo", production, schemas }
+        Self {
+            source: source.into(),
+            sources,
+            demo: source == "demo",
+            production,
+            writable: false,
+            schemas,
+        }
     }
 }
 
@@ -109,6 +120,18 @@ pub struct Cell {
     pub text: String,
 }
 
+impl Cell {
+    fn new(value: &Value) -> Self {
+        let class = match value {
+            Value::Null => "null",
+            Value::Int(_) => "num",
+            Value::Text(s) if s.is_empty() => "empty",
+            _ => "",
+        };
+        Self { class, text: text(value) }
+    }
+}
+
 pub struct Grid {
     pub heads: Vec<Head>,
     /// 컬럼 이름을 눌러 정렬할 수 있는지.
@@ -119,15 +142,6 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(columns: &[Column], key: &[usize], rows: &[Vec<Value>], stop: Option<Stop>) -> Self {
-        let cell = |value: &Value| Cell {
-            class: match value {
-                Value::Null => "null",
-                Value::Int(_) => "num",
-                Value::Text(s) if s.is_empty() => "empty",
-                _ => "",
-            },
-            text: text(value),
-        };
         Self {
             heads: columns
                 .iter()
@@ -147,7 +161,7 @@ impl Grid {
                 })
                 .collect(),
             sortable: false,
-            rows: rows.iter().map(|row| row.iter().map(cell).collect()).collect(),
+            rows: rows.iter().map(|row| row.iter().map(Cell::new).collect()).collect(),
             stop: stop.map(|s| match s {
                 Stop::Rows => "행 한도까지만 가져왔습니다",
                 Stop::Bytes => "크기 한도까지만 가져왔습니다",
@@ -346,6 +360,114 @@ pub struct SavedList {
 #[derive(Template)]
 #[template(path = "sql_result.html")]
 pub struct SqlResult {
+    /// 실행하지 않고 물을 때의 이유와, 그대로 되돌려받을 확인 글자.
+    pub ask: Option<(String, String)>,
     pub grid: Option<Grid>,
     pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "agents.html")]
+pub struct AgentsPage {
+    pub nav: Nav,
+    pub questions: Vec<Question>,
+}
+
+pub struct Diff {
+    pub changed: Vec<TableDiff>,
+    /// 한쪽에만 있는 테이블.
+    pub left: Vec<TableRef>,
+    pub right: Vec<TableRef>,
+}
+
+impl Diff {
+    pub fn new(all: Vec<TableDiff>) -> Self {
+        let (mut changed, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
+        for diff in all {
+            match diff.only {
+                Some(Side::Left) => left.push(diff.table),
+                Some(Side::Right) => right.push(diff.table),
+                None => changed.push(diff),
+            }
+        }
+        Self { changed, left, right }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.left.is_empty() && self.right.is_empty()
+    }
+}
+
+#[derive(Template)]
+#[template(path = "compare.html")]
+pub struct ComparePage {
+    pub nav: Nav,
+    pub with: String,
+    pub diff: Option<Diff>,
+    /// 한쪽의 인덱스와 외래 키를 읽지 못해 비교에서 뺐다.
+    pub partial: bool,
+    pub error: Option<String>,
+}
+
+impl ComparePage {
+    fn is_with(&self, name: &str) -> bool {
+        self.with == name
+    }
+}
+
+/// 두 연결에서 읽은 컬럼 하나. 컬럼이나 행이 없는 쪽은 `None` 이다.
+pub struct Pair {
+    pub name: String,
+    pub masked: bool,
+    pub differs: bool,
+    pub sides: [Option<Cell>; 2],
+}
+
+#[derive(Template)]
+#[template(path = "row.html")]
+pub struct RowPage {
+    pub nav: Nav,
+    pub name: String,
+    pub back: String,
+    pub with: String,
+    pub cells: Vec<Pair>,
+    pub note: String,
+    pub error: Option<String>,
+}
+
+impl RowPage {
+    /// 행이 양쪽에 다 있을 때만 다른 값을 표시한다. `cover` 면 고객 정보로 보이는 컬럼을 가린다.
+    pub fn set_rows(&mut self, table: &str, left: &Page, right: &Page, cover: bool) {
+        let both = !left.rows.is_empty() && !right.rows.is_empty();
+        let cell = |page: &Page, name: &str| {
+            let at = page.columns.iter().position(|c| c.name == name)?;
+            Some(Cell::new(&page.rows.first()?[at]))
+        };
+        let added = right.columns.iter().filter(|c| left.columns.iter().all(|l| l.name != c.name));
+        self.cells = left
+            .columns
+            .iter()
+            .chain(added)
+            .map(|c| {
+                let sides = [cell(left, &c.name), cell(right, &c.name)];
+                let differs = both
+                    && match &sides {
+                        [Some(a), Some(b)] => {
+                            a.text != b.text || (a.class == "null") != (b.class == "null")
+                        }
+                        _ => true,
+                    };
+                let masked = cover && is_private(table, &c.name);
+                Pair { name: c.name.clone(), masked, differs, sides }
+            })
+            .collect();
+        let differing = self.cells.iter().filter(|c| c.differs).count();
+        self.note = match (left.rows.is_empty(), right.rows.is_empty()) {
+            (true, true) => "두 연결 모두 이 키의 행이 없습니다".into(),
+            (true, false) => format!("{} 에 이 키의 행이 없습니다", self.nav.source),
+            (false, true) => format!("{} 에 이 키의 행이 없습니다", self.with),
+            _ if differing == 0 => "모든 값이 같습니다".into(),
+            _ => format!("{differing}개 컬럼이 다릅니다"),
+        };
+    }
 }

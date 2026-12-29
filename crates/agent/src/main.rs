@@ -1,7 +1,9 @@
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
-use pgdesk_agent::{Api, BrowseArgs, DescribeArgs, SqlArgs, TablesArgs, envelope, mcp};
-use pgdesk_core::{Client, DbError};
+use pgdesk_agent::{
+    Api, BrowseArgs, DescribeArgs, Hub, SearchArgs, SqlArgs, TablesArgs, envelope, mcp, open,
+};
+use pgdesk_core::DbError;
 use serde_json::Value as Json;
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -30,7 +32,9 @@ enum Cmd {
         #[arg(long)]
         schema: Option<String>,
     },
-    /// 테이블의 컬럼과 키
+    /// 이름에 글자가 든 테이블과 컬럼 찾기
+    Search { text: String },
+    /// 테이블의 컬럼, 키, 인덱스, 외래 키
     Describe { schema: String, table: String },
     /// 필터로 행 읽기
     Browse {
@@ -39,6 +43,9 @@ enum Cmd {
         /// 예: '{"column":"city","op":"eq","value":"가상시"}' (여러 번 쓰면 AND)
         #[arg(long = "filter", value_name = "JSON", value_parser = parse_json::<pgdesk_agent::FilterArg>)]
         filters: Vec<Shared<pgdesk_agent::FilterArg>>,
+        /// 예: '{"column":"id","desc":true}'
+        #[arg(long, value_name = "JSON", value_parser = parse_json::<pgdesk_agent::SortArg>)]
+        sort: Option<Shared<pgdesk_agent::SortArg>>,
         /// 직전 결과의 next_after. 예: '[100]'
         #[arg(long, value_name = "JSON", value_parser = parse_json::<Vec<Json>>)]
         after: Option<Shared<Vec<Json>>>,
@@ -55,8 +62,14 @@ enum Cmd {
         #[command(flatten)]
         bounds: Bounds,
     },
+    /// 다른 연결과 스키마 비교. 데이터는 읽지 않는다
+    Compare { other: String },
     /// 표준 입출력 MCP 서버
-    Mcp,
+    Mcp {
+        /// 연결 하나 대신, 에이전트에 열린 연결을 요청마다 고르게 한다
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Args)]
@@ -113,15 +126,18 @@ fn read_sql() -> Result<String, DbError> {
     Ok(sql)
 }
 
-async fn run(api: &Api, command: Cmd) -> Result<Json, DbError> {
+async fn run(api: &Api, other: Option<&Api>, command: Cmd) -> Result<Json, DbError> {
     match command {
         Cmd::Tables { schema } => api.tables(TablesArgs { schema }).await,
+        Cmd::Search { text } => api.search(SearchArgs { text }).await,
+        Cmd::Compare { .. } => api.compare(other.ok_or(DbError::Internal)?).await,
         Cmd::Describe { schema, table } => api.describe(DescribeArgs { schema, table }).await,
-        Cmd::Browse { schema, table, filters, after, dry_run, bounds } => {
+        Cmd::Browse { schema, table, filters, sort, after, dry_run, bounds } => {
             api.browse(BrowseArgs {
                 schema,
                 table,
                 filters: filters.into_iter().map(owned).collect::<Result<_, _>>()?,
+                sort: sort.map(owned).transpose()?,
                 after: after.map(owned).transpose()?,
                 max_rows: bounds.max_rows,
                 max_bytes: bounds.max_bytes,
@@ -141,7 +157,7 @@ async fn run(api: &Api, command: Cmd) -> Result<Json, DbError> {
             })
             .await
         }
-        Cmd::Mcp => Err(DbError::Internal),
+        Cmd::Mcp { .. } => Err(DbError::Internal),
     }
 }
 
@@ -163,27 +179,47 @@ async fn main() -> ExitCode {
             );
         }
     };
-    let name = cli.connection.as_deref();
-    let allowed = name.filter(|n| *n != "demo").map_or(Ok(()), |name| {
-        pgdesk_postgres::Connection::load(name).and_then(|c| c.for_agents())
-    });
-    let (source, open) = match allowed.and_then(|()| pgdesk_postgres::open(name)) {
-        Ok(opened) => opened,
-        Err(error) => return print(cli.connection.as_deref(), &Err(error)),
-    };
-    let api = Arc::new(Api::new(source, Client::new(open)));
-    if matches!(cli.command, Cmd::Mcp) {
+    let serve = async |hub| {
         let input = tokio::io::BufReader::new(tokio::io::stdin());
-        let served = mcp::serve(api, input, tokio::io::stdout()).await;
+        let served = mcp::serve(Arc::new(hub), input, tokio::io::stdout()).await;
         // 표준 입력을 읽는 스레드가 남아 있어도 바로 끝낸다.
         std::process::exit(i32::from(served.is_err()));
+    };
+    if matches!(cli.command, Cmd::Mcp { all: true }) {
+        // 하나로 좁히려던 것일 수 있으니 조용히 모두 열지 않는다.
+        if cli.connection.is_some() {
+            let message = "--connection 과 --all 은 함께 쓸 수 없습니다";
+            return print(None, &Err(DbError::InvalidRequest(message.into())));
+        }
+        serve(Hub::all()).await;
     }
-    let work = run(&api, cli.command);
+    let api = match cli.connection.as_deref() {
+        Some("demo") => Err(DbError::InvalidRequest("demo 는 모의 데이터의 이름입니다".into())),
+        name => open(name.unwrap_or("demo")),
+    };
+    let api = match api {
+        Ok(api) => api,
+        Err(error) => return print(cli.connection.as_deref(), &Err(error)),
+    };
+    if matches!(cli.command, Cmd::Mcp { .. }) {
+        serve(Hub::One(Arc::clone(&api))).await;
+    }
+    let other = match &cli.command {
+        Cmd::Compare { other } => match open(other) {
+            Ok(other) => Some(other),
+            Err(error) => return print(Some(api.source()), &Err(error)),
+        },
+        _ => None,
+    };
+    let work = run(&api, other.as_deref(), cli.command);
     tokio::pin!(work);
     let result = tokio::select! {
         result = &mut work => result,
         _ = tokio::signal::ctrl_c() => {
             api.close();
+            if let Some(other) = &other {
+                other.close();
+            }
             work.await
         }
     };

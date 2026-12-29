@@ -1,0 +1,26 @@
+{% extends "layout.html" %}
+{% block title %}스키마 비교 · pgdesk{% endblock %}
+{% block main %}
+<h1>스키마 비교</h1>
+<form method="get" action="/compare" class="bar">
+  <span>{{ nav.source }}</span>
+  <label>비교할 연결 <select name="with">{% for s in nav.sources %}{% if !s.2 %}<option value="{{ s.0 }}"{% if self.is_with(s.0) %} selected{% endif %}>{{ s.1 }}</option>{% endif %}{% endfor %}</select></label>
+  <button class="primary">비교</button>
+</form>
+<p class="hint">테이블, 컬럼, 키, 인덱스의 첫 컬럼, 외래 키를 비교합니다. 데이터는 읽지 않습니다. 두 계정이 읽을 수 있는 테이블만 보므로, 한쪽에만 있다고 나오면 권한이 없는 것일 수도 있습니다.</p>
+{% match error %}{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
+{% if partial %}<p class="warn" role="status">인덱스와 외래 키를 읽지 못해 컬럼과 키만 비교했습니다.</p>{% endif %}
+{% match diff %}{% when Some with (diff) %}
+{% if diff.is_empty() %}<p>차이가 없습니다.</p>{% else %}
+<p>다른 테이블 {{ diff.changed.len() }}개, {{ nav.source }} 에만 {{ diff.left.len() }}개, {{ with }} 에만 {{ diff.right.len() }}개</p>
+<div class="scroll">
+{% if !diff.changed.is_empty() %}<div class="grid plain"><table>
+<thead><tr><th scope="col">테이블</th><th scope="col">다른 것</th><th scope="col">{{ nav.source }}</th><th scope="col">{{ with }}</th></tr></thead>
+<tbody>{% for t in diff.changed %}{% for c in t.changes %}<tr><td>{% if loop.first %}{{ t.table }}{% endif %}</td><td>{{ c.what }}</td><td{% if c.left == "" %} class="null"{% endif %}>{% if c.left == "" %}없음{% else %}{{ c.left }}{% endif %}</td><td{% if c.right == "" %} class="null"{% endif %}>{% if c.right == "" %}없음{% else %}{{ c.right }}{% endif %}</td></tr>
+{% endfor %}{% endfor %}</tbody></table></div>{% endif %}
+{% if !diff.left.is_empty() %}<details><summary>{{ nav.source }} 에만 있는 테이블 {{ diff.left.len() }}개</summary><ul>{% for t in diff.left %}<li>{{ t }}</li>{% endfor %}</ul></details>{% endif %}
+{% if !diff.right.is_empty() %}<details><summary>{{ with }} 에만 있는 테이블 {{ diff.right.len() }}개</summary><ul>{% for t in diff.right %}<li>{{ t }}</li>{% endfor %}</ul></details>{% endif %}
+</div>
+{% endif %}
+{% when None %}{% endmatch %}
+{% endblock %}

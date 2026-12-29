@@ -38,8 +38,8 @@ done
 PGDESK_TEST_PORT=$(docker port "$name" 5432/tcp | sed 's/.*://')
 export PGDESK_TEST_PORT PGDESK_TEST_CA="$work/ca.crt" PGDESK_CONFIG="$work/connections.json"
 cat >"$PGDESK_CONFIG" <<J
-{"test": {"host": "localhost", "port": $PGDESK_TEST_PORT, "dbname": "postgres", "user": "reader",
-  "ca_file": "$work/ca.crt", "password_command": ["printf", "reader-pw"]}}
+{"test": {"host": "localhost", "port": $PGDESK_TEST_PORT, "dbname": "postgres", "user": "viewer",
+  "ca_file": "$work/ca.crt", "password_command": ["printf", "viewer-pw"]}}
 J
 # ssh 자리에 두는 시험용 명령. `-W 주소:포트` 만 잇고 `down` 은 실패한다.
 # `waking` 은 되살아나는 터널처럼 한 번 답 없이 끊고 11초 동안 거절한 뒤 이어진다.
@@ -72,5 +72,8 @@ while data := server.recv(65536):
 S
 chmod +x "$work/bin/ssh"
 PATH="$work/bin:$PATH" cargo test -p pgdesk-postgres --test live -- --ignored
-# CLI 를 거친 전체 경로
-cargo run -q -p pgdesk-agent -- --connection test browse app people --max-rows 1
+# CLI 를 거친 전체 경로. 기록은 임시 폴더에 남긴다
+mkdir -p "$work/.config/pgdesk"
+cargo build -q -p pgdesk-agent
+HOME="$work" target/debug/pgdesk --connection test browse app people --max-rows 1
+grep -q people "$work/.config/pgdesk/agent-log.jsonl"

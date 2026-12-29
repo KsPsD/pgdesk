@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+{% block title %}에이전트 기록 · pgdesk{% endblock %}
+{% block main %}
+<h1>에이전트 기록</h1>
+<p class="hint">CLI 와 MCP 로 물은 것입니다. 결과는 남기지 않습니다. SQL 에 적은 값은 그대로 보입니다.</p>
+{% if questions.is_empty() %}<p>아직 없습니다.</p>{% else %}
+<div class="bar"><button type="button" id="clear-agents">모든 연결의 기록 지우기</button></div>
+<div class="grid plain" tabindex="0" role="region" aria-label="에이전트 기록"><table>
+<thead><tr><th scope="col">시각</th><th scope="col">연결</th><th scope="col">종류</th><th scope="col">내용</th></tr></thead>
+<tbody>{% for q in questions %}<tr><td><time data-at="{{ q.at }}"></time></td><td>{{ q.source }}</td><td>{{ q.tool }}</td><td>{{ q.detail }}</td></tr>
+{% endfor %}</tbody>
+</table></div>{% endif %}
+{% endblock %}

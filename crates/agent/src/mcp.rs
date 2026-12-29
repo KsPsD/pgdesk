@@ -2,7 +2,7 @@
 //!
 //! `initialize` 를 쓰는 개정판(2025-11-25 까지)만 지원한다.
 
-use crate::{Api, envelope, parse_args};
+use crate::{Api, Hub, envelope, parse_args};
 use pgdesk_core::DbError;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ type Running = Arc<Mutex<HashMap<String, AbortHandle>>>;
 
 /// 입력이 끝나면 진행 중인 작업을 취소하고 돌아온다.
 pub async fn serve(
-    api: Arc<Api>,
+    hub: Arc<Hub>,
     input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
@@ -30,10 +30,10 @@ pub async fn serve(
         while let Some(line) = lines.next_line().await? {
             while tasks.try_join_next().is_some() {}
             if !line.trim().is_empty() {
-                handle(&api, &line, &tx, &running, &mut tasks);
+                handle(&hub, &line, &tx, &running, &mut tasks);
             }
         }
-        api.close();
+        hub.close();
         io::Result::Ok(())
     };
     let write = async move {
@@ -51,7 +51,7 @@ fn failure(id: &Json, code: i32, message: &str) -> Json {
 }
 
 fn handle(
-    api: &Arc<Api>,
+    hub: &Arc<Hub>,
     line: &str,
     tx: &UnboundedSender<Json>,
     running: &Running,
@@ -99,31 +99,47 @@ fn handle(
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools() }),
+        "tools/list" => json!({ "tools": tools(hub.is_all()) }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default().to_owned();
-            if !tools().iter().any(|t| t["name"] == *name) {
+            if !tools(hub.is_all()).iter().any(|t| t["name"] == *name) {
                 return send(failure(&id, -32602, "Unknown tool"));
             }
-            let args = match params["arguments"].take() {
+            let mut args = match params["arguments"].take() {
                 Json::Null => json!({}),
                 args => args,
             };
             let key = id.to_string();
-            let (api, tx, done) = (Arc::clone(api), tx.clone(), Arc::clone(running));
+            let (hub, tx, done) = (Arc::clone(hub), tx.clone(), Arc::clone(running));
             // 작업이 먼저 끝나 지우고 난 뒤에 등록되지 않도록 잠근 채 시작한다.
             let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
             if running.contains_key(&key) {
                 return send(failure(&id, -32600, "Request id already in use"));
             }
             let task = tasks.spawn(async move {
-                let result = call(&api, &name, args).await;
+                let (source, result) = match name.as_str() {
+                    "list_connections" => (None, Ok(Hub::connections())),
+                    _ => match hub.pick(&mut args) {
+                        Ok(api) => {
+                            let result = match name.as_str() {
+                                "compare_schemas" => match hub.named(&mut args, "other") {
+                                    Ok(other) => api.compare(&other).await,
+                                    Err(error) => Err(error),
+                                },
+                                _ => call(&api, &name, args).await,
+                            };
+                            (Some(api), result)
+                        }
+                        Err(error) => (None, Err(error)),
+                    },
+                };
+                let source = source.as_ref().map(|api| api.source());
                 done.lock().unwrap_or_else(PoisonError::into_inner).remove(&id.to_string());
                 let _ = tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{ "type": "text", "text": envelope(Some(api.source()), &result).to_string() }],
+                        "content": [{ "type": "text", "text": envelope(source, &result).to_string() }],
                         "isError": result.is_err(),
                     }
                 }));
@@ -139,6 +155,7 @@ fn handle(
 async fn call(api: &Api, name: &str, args: Json) -> Result<Json, DbError> {
     match name {
         "list_tables" => api.tables(parse_args(args)?).await,
+        "search_schema" => api.search(parse_args(args)?).await,
         "describe_table" => api.describe(parse_args(args)?).await,
         "browse_table" => api.browse(parse_args(args)?).await,
         "run_sql" => api.sql(parse_args(args)?).await,
@@ -160,7 +177,8 @@ fn tool(name: &str, description: &str, properties: Json, required: &[&str]) -> J
     })
 }
 
-fn tools() -> Vec<Json> {
+/// `all` 이면 도구마다 연결을 고르는 인자가 붙는다.
+fn tools(all: bool) -> Vec<Json> {
     let text = json!({ "type": "string" });
     let limits = json!({
         "max_rows": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
@@ -176,17 +194,23 @@ fn tools() -> Vec<Json> {
         }
         own
     };
-    vec![
+    let mut tools = vec![
         tool("list_tables", "테이블 목록과 키", json!({ "schema": text }), &[]),
         tool(
+            "search_schema",
+            "이름에 글자가 든 테이블과 컬럼을 찾는다. 어느 테이블인지 모를 때 목록 전체보다 먼저 쓴다.",
+            json!({ "text": text }),
+            &["text"],
+        ),
+        tool(
             "describe_table",
-            "테이블의 컬럼, 형식, 키",
+            "테이블의 컬럼, 형식, 키, 대략적인 행 수, 인덱스의 첫 컬럼, 외래 키(references)와 이 테이블을 가리키는 외래 키(referenced_by)",
             json!({ "schema": text, "table": text }),
             &["schema", "table"],
         ),
         tool(
             "browse_table",
-            "SQL 없이 필터로 행을 읽는다. 키 순서로 정렬된다. 이 도구를 run_sql 보다 먼저 쓴다.",
+            "SQL 없이 필터로 행을 읽는다. sort 가 없으면 키 순서다. 이 도구를 run_sql 보다 먼저 쓴다.",
             with_limits(json!({
                 "schema": text,
                 "table": text,
@@ -206,7 +230,15 @@ fn tools() -> Vec<Json> {
                         "additionalProperties": false,
                     },
                 },
-                "after": { "type": "array", "description": "직전 결과의 next_after" },
+                "sort": {
+                    "type": "object",
+                    "description": "큰 테이블에서는 describe_table 의 indexed 에 있는 컬럼만 쓴다",
+                    "properties": { "column": text, "desc": { "type": "boolean", "default": false } },
+                    "required": ["column"],
+                    "additionalProperties": false,
+                },
+                "after": { "type": "array",
+                    "description": "직전 결과의 next_after. filters 와 sort 는 그대로 둔다" },
                 "dry_run": { "type": "boolean", "default": false,
                     "description": "실행하지 않고 SQL 만 본다" },
             })),
@@ -218,5 +250,22 @@ fn tools() -> Vec<Json> {
             with_limits(json!({ "sql": text })),
             &["sql"],
         ),
-    ]
+    ];
+    if all {
+        let connection = json!({ "type": "string", "description": "list_connections 의 이름" });
+        for tool in &mut tools {
+            tool["inputSchema"]["properties"]["connection"] = connection.clone();
+            if let Some(required) = tool["inputSchema"]["required"].as_array_mut() {
+                required.insert(0, json!("connection"));
+            }
+        }
+        tools.insert(0, tool("list_connections", "쓸 수 있는 연결", json!({}), &[]));
+        tools.push(tool(
+            "compare_schemas",
+            "두 연결의 테이블, 컬럼, 키, 인덱스, 외래 키 차이. 데이터는 읽지 않는다. 두 계정이 읽을 수 있는 테이블만 보므로 only_in 은 권한이 없는 것일 수도 있다.",
+            json!({ "connection": connection, "other": connection }),
+            &["connection", "other"],
+        ));
+    }
+    tools
 }
