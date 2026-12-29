@@ -23,6 +23,7 @@
       <button type="button" class="remove" aria-label="필터 지우기">×</button>
     </div>
   </template>
+  {% if sort.is_some() && grid.is_none() %}<button type="button" class="unsort">정렬 풀기</button>{% endif %}
   <button type="button" id="add-filter">필터 추가</button>
   <button class="primary">적용</button>
 </form>
@@ -43,7 +44,7 @@
 {% include "grid.html" %}
 {% when None %}{% endmatch %}
 {% if !sql.is_empty() %}
-<details><summary>이 조회의 SQL</summary><pre>{{ sql }}</pre>
+<details><summary>이 조회의 SQL</summary><pre>{{ sql }}</pre>{% if nav.production %}<p class="hint">프로덕션에서는 값을 보여 주지 않습니다.</p>{% endif %}
 {% if !params.is_empty() %}<ol>{% for p in params %}<li><code>{{ p }}</code></li>{% endfor %}</ol>{% endif %}
 </details>
 {% endif %}

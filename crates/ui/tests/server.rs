@@ -223,7 +223,7 @@ async fn sorting_warns_on_test_and_asks_first_on_production() {
     assert!(text.contains("고객-2500") && text.contains("aria-sort=\"descending\""));
     let link = text.split("rel=\"next\"").next().unwrap().rsplit("<a href=\"").next().unwrap();
     let (_, second) = get(port, link.split('"').next().unwrap()).await;
-    assert!(second.contains("고객-2400") && !second.contains("고객-2401"));
+    assert!(second.contains("title=\"고객-2400\"") && !second.contains("title=\"고객-2401\""));
     // NULL 다음부터 이어 읽는다.
     let (_, nulls) = view(port, "/t/demo/customers", "s=city&d=desc&z=&a=2400").await;
     assert!(nulls.contains("고객-2396") && !nulls.contains("고객-2400"));
@@ -233,7 +233,12 @@ async fn sorting_warns_on_test_and_asks_first_on_production() {
     assert_eq!(code, 200);
     assert!(asked.contains("아직 실행하지 않았습니다") && !asked.contains("고객-2500"));
     let link = asked.split("\">그래도 조회").next().unwrap().rsplit('"').next().unwrap();
-    assert!(get(port, link).await.1.contains("고객-2500"));
+    let (_, first) = get(port, link).await;
+    assert!(first.contains("고객-2500"));
+    // 이어 읽을 위치에 든 가린 값이 SQL 설명으로 새지 않는다.
+    let link = first.split("rel=\"next\"").next().unwrap().rsplit("<a href=\"").next().unwrap();
+    let (_, second) = get(port, link.split('"').next().unwrap()).await;
+    assert!(second.contains("data-value=\"고객-2400\"") && !second.contains("고객-2401"));
 }
 
 #[tokio::test]
@@ -260,4 +265,26 @@ async fn hidden_columns_are_remembered_and_links_go_both_ways() {
     let (_, items) = get(port, "/t/demo/order_items").await;
     assert!(items.contains("customers.id") && items.contains("class=\"go\""));
     assert!(!items.contains("개 숨김"));
+}
+
+#[tokio::test]
+async fn saved_queries_are_listed_escaped_and_belong_to_each_source() {
+    let port = start().await;
+    let save = |body: &'static str| post(port, "/sql/saved", body);
+    let (code, list) = save("source=demo&name=%3Cb%3E&sql=select+0").await;
+    assert_eq!(code, 200);
+    assert!(list.contains("data-name=\"&lt;b&gt;\"") && !list.contains("<b>"));
+    let (_, list) = save("source=demo&name=%3Cb%3E&sql=select+1").await;
+    assert!(list.contains("<code>select 1</code>") && !list.contains("select 0"));
+    assert_eq!(save("source=demo&name=+&sql=select+1").await.0, 400);
+    assert_eq!(save("source=demo&name=a&sql=").await.0, 400);
+    assert_eq!(save("source=other&name=a&sql=select+1").await.0, 400);
+    assert_eq!(post(port, "/sql/saved/delete", "source=other&name=%3Cb%3E").await.0, 400);
+    assert!(get(port, "/sql").await.1.contains("<code>select 1</code>"));
+
+    assert_eq!(post(port, "/source", "source=other").await.0, 204);
+    assert!(!get(port, "/sql").await.1.contains("<code>select 1</code></button>"));
+    assert_eq!(post(port, "/source", "source=demo").await.0, 204);
+    let (code, list) = post(port, "/sql/saved/delete", "source=demo&name=%3Cb%3E").await;
+    assert!(code == 200 && !list.contains("data-name"));
 }

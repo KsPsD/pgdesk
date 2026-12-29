@@ -52,15 +52,15 @@ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
   AND ($1::text IS NULL OR (n.nspname = $1::text AND c.relname = $2::text))
 ORDER BY n.nspname, c.relname, a.attnum";
 
-/// 테이블마다 대략적인 행 수와, 조건 없는 B-tree 인덱스의 첫 컬럼.
+/// 테이블마다 대략적인 행 수(0 은 통계가 없는 것과 구분되지 않아 뺀다)와, 조건 없는 B-tree 인덱스의 첫 컬럼.
 /// 파티션 테이블은 자체 통계가 없을 수 있어 바로 아래 파티션을 더한다.
 const DETAILS: &str = "
 SELECT n.nspname::text, c.relname::text,
        CASE WHEN c.relkind = 'p' AND c.reltuples <= 0 THEN (
-                SELECT pg_catalog.sum(p.reltuples) FILTER (WHERE p.reltuples >= 0)
+                SELECT pg_catalog.sum(p.reltuples) FILTER (WHERE p.reltuples > 0)
                 FROM pg_catalog.pg_inherits h JOIN pg_catalog.pg_class p ON p.oid = h.inhrelid
                 WHERE h.inhparent = c.oid)
-            WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 THEN c.reltuples
+            WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples > 0 THEN c.reltuples
        END::float8,
        ARRAY(SELECT DISTINCT a.attname::text
              FROM pg_catalog.pg_index i
@@ -552,8 +552,11 @@ impl DataSource for PgSource {
     fn tables(&mut self, ctx: &OpContext) -> Result<Vec<TableInfo>, DbError> {
         self.run(ctx, async |tx| {
             let mut tables = catalog(tx, None).await?;
-            details(tx, &mut tables).await?;
-            Ok(tables)
+            match details(tx, &mut tables).await {
+                // 부가 정보라서 서버가 거절해도 목록은 보여 준다.
+                Ok(()) | Err(DbError::Server { .. }) => Ok(tables),
+                Err(error) => Err(error),
+            }
         })
     }
 

@@ -50,6 +50,13 @@ echo 'select 1' | pgdesk sql
 
 3. `pgdesk --connection mydb tables`, `pgdesk-ui --connection mydb`, `pgdesk --connection mydb mcp`
 
+## 화면
+
+- 컬럼 이름을 누르면 정렬한다. 큰 테이블에서 인덱스를 못 쓰는 조회는 경고하고, 프로덕션에서는 실행 전에 묻는다
+- 외래 키 옆의 ↗ 는 가리키는 행으로 간다. 셀을 누르면 그 값을 참조하는 테이블도 찾을 수 있다
+- 프로덕션에서는 이름으로 보아 고객 정보 같은 컬럼을 가리고, 셀을 누르면 보여 준다
+- ⌘K 테이블 열기, ⌘F 결과에서 찾기, SQL 에 이름 붙여 저장
+
 ## 확인
 
 - `./check.sh`: 형식, 린트, 모의 데이터 시험 (앱까지 빌드하므로 맥에서 돌린다)

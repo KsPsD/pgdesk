@@ -180,21 +180,21 @@ impl Grid {
                 None => ("", "asc"),
             };
             let readable = |table: &TableRef| tables.iter().any(|t| t.table == *table);
-            let link = |table: &TableRef, from: &[String], to: &[String]| {
+            let link = |table: &TableRef, from: &[String], to: &[String], out: bool| {
                 let pairs: Vec<_> = from.iter().zip(to).collect();
-                json!({ "path": path(table), "to": format!("{}.{}", table.name, to.join(", ")), "pairs": pairs })
+                json!({ "path": path(table), "to": format!("{}.{}", table.name, to.join(", ")), "pairs": pairs, "out": out })
             };
             let mut links: Vec<_> = info
                 .links
                 .iter()
                 .filter(|l| l.columns.contains(&head.name) && readable(&l.to))
-                .map(|l| link(&l.to, &l.columns, &l.to_columns))
+                .map(|l| link(&l.to, &l.columns, &l.to_columns, true))
                 .collect();
             head.points = !links.is_empty();
             for other in tables {
                 let back = other.links.iter();
                 let back = back.filter(|l| l.to == info.table && l.to_columns.contains(&head.name));
-                links.extend(back.map(|l| link(&other.table, &l.to_columns, &l.columns)));
+                links.extend(back.map(|l| link(&other.table, &l.to_columns, &l.columns, false)));
             }
             if !links.is_empty() {
                 head.links = json!(links).to_string();
@@ -333,6 +333,14 @@ impl TablePage {
 pub struct SqlPage {
     pub nav: Nav,
     pub history: Vec<String>,
+    /// 이름과 SQL.
+    pub saved: Vec<(String, String)>,
+}
+
+#[derive(Template)]
+#[template(path = "saved.html")]
+pub struct SavedList {
+    pub saved: Vec<(String, String)>,
 }
 
 #[derive(Template)]

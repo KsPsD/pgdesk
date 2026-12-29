@@ -49,9 +49,9 @@ if (filters) {
     openView(filters.getAttribute("action"), new FormData(filters));
   });
   document.addEventListener("click", (event) => {
-    const sort = event.target.closest("button.sort");
+    const sort = event.target.closest("button.sort, button.unsort");
     if (!sort) return;
-    const next = sort.dataset.next;
+    const next = sort.dataset.next ?? "";
     filters.elements.namedItem("s").value = next && sort.closest("th").dataset.name;
     filters.elements.namedItem("d").value = next;
     filters.requestSubmit();
@@ -146,6 +146,7 @@ const linksOf = (td) => {
     .filter((link) => link.pairs.every(([from]) => !value(from).classList.contains("null")))
     .map((link) => ({
       to: link.to,
+      out: link.out,
       open: () => openView(link.path, link.pairs.flatMap(([from, to]) => [["c", to], ["o", "eq"], ["v", full(value(from))]])),
     }));
 };
@@ -161,8 +162,10 @@ const csv = (table) => {
 };
 document.addEventListener("click", (event) => {
   const td = event.target.closest(".grid td");
-  if (td && event.target.closest(".go")) {
-    linksOf(td)[0]?.open();
+  // 복합 키의 일부가 NULL 이면 가리키는 행이 없다. 그때는 셀을 연다.
+  const target = td && event.target.closest(".go") && linksOf(td).find((link) => link.out);
+  if (target) {
+    target.open();
   } else if (td && getSelection().isCollapsed) {
     cell.querySelector("strong").textContent = td.closest("table").tHead.rows[0].cells[td.cellIndex].dataset.name;
     cell.querySelector("pre").textContent = pretty(full(td));

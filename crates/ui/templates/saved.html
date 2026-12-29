@@ -1,0 +1,2 @@
+{% if !saved.is_empty() %}<h2>저장한 쿼리</h2>
+<ul>{% for (name, sql) in saved %}<li data-name="{{ name }}"><button type="button" class="load"><strong>{{ name }}</strong> <code>{{ sql }}</code></button><button type="button" class="delete" aria-label="{{ name }} 지우기">×</button></li>{% endfor %}</ul>{% endif %}

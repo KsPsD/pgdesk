@@ -4,6 +4,7 @@ mod columns;
 mod history;
 mod local;
 mod privacy;
+mod saved;
 mod security;
 mod view;
 
@@ -26,8 +27,9 @@ use std::time::{Duration, Instant};
 use columns::HiddenColumns;
 use history::History;
 pub use local::{Error, Server, bind};
+use saved::Saved;
 pub use security::new_token;
-use view::{FilterRow, Grid, HomePage, Nav, SqlPage, SqlResult, TablePage};
+use view::{FilterRow, Grid, HomePage, Nav, SavedList, SqlPage, SqlResult, TablePage};
 
 const BROWSE_LIMITS: Limits = Limits { max_rows: 100, max_bytes: 1024 * 1024 };
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +68,7 @@ pub(crate) struct App {
     sources: Sources,
     history: History,
     hidden: HiddenColumns,
+    saved: Saved,
     current: Mutex<Arc<Current>>,
     running: Mutex<HashMap<String, CancelHandle>>,
     /// 경로와 조회 조건. 주소에는 번호만 넣어 필터 값이 브라우저 기록에 남지 않게 한다.
@@ -78,6 +81,18 @@ impl App {
     /// 요청 하나는 처음 받은 원본을 끝까지 쓴다.
     fn current(&self) -> Arc<Current> {
         Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// 화면에 보이던 원본. 다른 탭에서 바꿨으면 오류다.
+    fn shown(&self, source: &str) -> Result<Arc<Current>, DbError> {
+        let current = self.current();
+        if source == current.name {
+            Ok(current)
+        } else {
+            Err(DbError::InvalidRequest(
+                "다른 탭에서 연결을 바꿨습니다. 새로고침한 뒤 실행하세요".into(),
+            ))
+        }
     }
 
     fn nav(&self, current: &Current, tables: &[TableInfo], table: Option<&TableRef>) -> Nav {
@@ -111,9 +126,11 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
     let file = |name: &str| sources.folder.as_ref().map(|folder| folder.join(name));
     let history = History::open(file("sql-history.json"));
     let hidden = HiddenColumns::open(file("hidden-columns.json"));
+    let saved = Saved::open(file("saved-queries.json"));
     let state = Arc::new(App {
         history,
         hidden,
+        saved,
         sources,
         current: Mutex::new(Arc::new(Current { name, db, catalog: Mutex::default() })),
         running: Mutex::default(),
@@ -131,6 +148,9 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
         .route("/sql/run", post(run_sql))
         .route("/sql/cancel", post(cancel_sql))
         .route("/sql/history/clear", post(clear_history))
+        .route("/sql/saved", post(save_query))
+        .route("/sql/saved/delete", post(delete_query))
+        .route("/tools.js", get(|| asset("text/javascript", include_str!("../assets/tools.js"))))
         .route("/style.css", get(|| asset("text/css", include_str!("../assets/style.css"))))
         .route("/app.js", get(|| asset("text/javascript", include_str!("../assets/app.js"))))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), security::guard))
@@ -220,8 +240,11 @@ async fn hide_columns(State(app): Shared, Form(form): Form<ColumnsForm>) -> Stat
     if form.source != app.current().name || !form.path.starts_with("/t/") {
         return StatusCode::BAD_REQUEST;
     }
-    app.hidden.set(form.source, form.path, hidden);
-    StatusCode::NO_CONTENT
+    if app.hidden.set(form.source, form.path, hidden) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 
 async fn home(State(app): Shared) -> Response {
@@ -241,7 +264,8 @@ async fn sql_page(State(app): Shared) -> Response {
     let current = app.current();
     let tables = catalog(&current, false).await.unwrap_or_default();
     let history = app.history.of(&current.name);
-    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history })
+    let saved = app.saved.of(&current.name);
+    page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history, saved })
 }
 
 #[derive(Default)]
@@ -359,6 +383,7 @@ async fn table(
     let mut view = TablePage::new(nav, info, asked.filters);
     (view.sort, view.forced) = (asked.sort, asked.forced);
     view.hidden = app.hidden.of(&current.name, &view.path);
+    view.hidden.retain(|h| info.column(h).is_some());
     if continued {
         view.first = Some(app.view_url(&view.path, view.query(&[])));
     }
@@ -371,12 +396,16 @@ async fn table(
         let request = browse_request(info, &view.filters, view.sort.clone(), &after)?;
         let query = browse_sql(info, &request)?;
         view.sql = query.text;
-        view.params = query.params.iter().map(view::text).collect();
+        // 이어 읽을 위치에는 가린 컬럼의 값도 들어 있다.
+        if !view.nav.production {
+            view.params = query.params.iter().map(view::text).collect();
+        }
         view.warning = slow_reason(info, &request);
         // 프로덕션에서는 느릴 조회를 바로 보내지 않고 한 번 더 묻는다.
         if view.warning.is_some() && view.nav.production && !view.forced {
             view.forced = true;
-            view.anyway = Some(app.view_url(&view.path, view.query(&[])));
+            let after = request.after.unwrap_or_default();
+            view.anyway = Some(app.view_url(&view.path, view.query(&after)));
             return Ok(None);
         }
         match current.db.browse.call(Command::Browse(request), BROWSE_TIMEOUT).await? {
@@ -430,19 +459,16 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
     if form.op.is_empty() || form.op.len() > 64 {
         return Err(DbError::InvalidRequest("실행 이름이 올바르지 않습니다".into()));
     }
-    let current = app.current();
-    if form.source != current.name {
-        return Err(DbError::InvalidRequest(
-            "다른 탭에서 연결을 바꿨습니다. 새로고침한 뒤 실행하세요".into(),
-        ));
-    }
+    let current = app.shown(&form.source)?;
     let limits = Limits { max_rows: form.max_rows, max_bytes: SQL_MAX_BYTES };
+    let asked;
     let (pending, _registered) = {
         let mut running = app.running.lock().unwrap_or_else(PoisonError::into_inner);
         if running.contains_key(&form.op) {
             return Err(DbError::InvalidRequest("이미 실행 중인 요청입니다".into()));
         }
         app.history.add(&current.name, &form.sql);
+        asked = form.sql.clone();
         let text = if form.explain { format!("EXPLAIN {}", form.sql) } else { form.sql };
         let command = Command::Sql { text, limits };
         let pending = current.db.sql.start(command, Duration::from_secs(form.timeout_s))?;
@@ -453,7 +479,7 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
         Output::Sql(out) => {
             let mut grid = Grid::new(&out.columns, &[], &out.rows, out.stop);
             if current.db.production {
-                grid.mask("");
+                grid.mask(&asked);
             }
             Ok(grid)
         }
@@ -466,6 +492,33 @@ async fn run_sql(State(app): Shared, Form(form): Form<RunForm>) -> Response {
         Ok(grid) => page(StatusCode::OK, &SqlResult { grid: Some(grid), error: None }),
         Err(e) => page(status(&e), &SqlResult { grid: None, error: Some(e.to_string()) }),
     }
+}
+
+#[derive(Deserialize)]
+struct SaveForm {
+    source: String,
+    name: String,
+    /// 지울 때는 없다.
+    #[serde(default)]
+    sql: String,
+}
+
+fn saved_list(app: &App, source: &str, result: Result<(), DbError>) -> Response {
+    match result {
+        Ok(()) => page(StatusCode::OK, &SavedList { saved: app.saved.of(source) }),
+        Err(e) => (status(&e), e.to_string()).into_response(),
+    }
+}
+
+async fn save_query(State(app): Shared, Form(form): Form<SaveForm>) -> Response {
+    let saved =
+        app.shown(&form.source).and_then(|c| app.saved.save(&c.name, &form.name, &form.sql));
+    saved_list(&app, &form.source, saved)
+}
+
+async fn delete_query(State(app): Shared, Form(form): Form<SaveForm>) -> Response {
+    let deleted = app.shown(&form.source).and_then(|c| app.saved.delete(&c.name, &form.name));
+    saved_list(&app, &form.source, deleted)
 }
 
 async fn clear_history(State(app): Shared) -> StatusCode {

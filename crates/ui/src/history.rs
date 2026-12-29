@@ -15,10 +15,10 @@ pub fn read_private<T: DeserializeOwned + Default>(path: Option<&Path>) -> T {
         .unwrap_or_default()
 }
 
-/// 못 남겨도 조회는 막지 않는다. 고객 정보가 있을 수 있어 본인만 읽게 한다.
-pub fn write_private(path: Option<&Path>, value: &impl Serialize) {
-    let Some(path) = path else { return };
-    let Ok(bytes) = serde_json::to_vec(value) else { return };
+/// 고객 정보가 있을 수 있어 본인만 읽게 한다. 파일에 남기지 못했으면 `false`.
+pub fn write_private(path: Option<&Path>, value: &impl Serialize) -> bool {
+    let Some(path) = path else { return true };
+    let Ok(bytes) = serde_json::to_vec(value) else { return false };
     let next = path.with_extension("tmp");
     let written = OpenOptions::new()
         .write(true)
@@ -27,9 +27,7 @@ pub fn write_private(path: Option<&Path>, value: &impl Serialize) {
         .mode(0o600)
         .open(&next)
         .and_then(|mut file| file.write_all(&bytes));
-    if written.is_ok() {
-        let _ = fs::rename(&next, path);
-    }
+    written.and_then(|()| fs::rename(&next, path)).is_ok()
 }
 
 /// 실행한 SQL. 연결 이름과 함께 최근 것부터 둔다. 결과는 남기지 않는다.
@@ -69,7 +67,8 @@ impl History {
     }
 
     fn save(&self, items: &[(String, String)]) {
-        write_private(self.path.as_deref(), &items);
+        // 못 남겨도 조회는 막지 않는다.
+        let _ = write_private(self.path.as_deref(), &items);
     }
 }
 

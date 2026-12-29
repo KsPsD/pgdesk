@@ -6,6 +6,7 @@
 <title>{% block title %}pgdesk{% endblock %}</title>
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
+<script src="/tools.js" defer></script>
 </head>
 <body{% if nav.production %} class="production"{% endif %}>
 <aside>
@@ -29,6 +30,8 @@
   </nav>
 </aside>
 <dialog id="cell" aria-label="셀 내용"><div class="bar"><strong></strong><button type="button" class="copy">복사</button><button type="button" class="close">닫기</button></div><div id="cell-links" class="bar"></div><pre tabindex="0"></pre></dialog>
+<dialog id="jump" aria-label="테이블 바로 열기"><input type="text" placeholder="테이블 바로 열기" aria-label="테이블 바로 열기" autocomplete="off" spellcheck="false" autofocus><ul></ul></dialog>
+<div id="find" role="search" hidden><input type="text" placeholder="결과에서 찾기" aria-label="결과에서 찾기" autocomplete="off" spellcheck="false"><output></output><button type="button" aria-label="찾기 닫기">×</button></div>
 <main>{% block main %}{% endblock %}</main>
 </body>
 </html>

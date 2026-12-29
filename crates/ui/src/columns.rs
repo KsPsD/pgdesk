@@ -25,12 +25,12 @@ impl HiddenColumns {
             .unwrap_or_default()
     }
 
-    pub fn set(&self, source: String, table: String, hidden: Vec<String>) {
+    pub fn set(&self, source: String, table: String, hidden: Vec<String>) -> bool {
         let mut items = self.items.lock().unwrap_or_else(PoisonError::into_inner);
         items.retain(|i| i.0 != source || i.1 != table);
         if !hidden.is_empty() {
             items.push((source, table, hidden));
         }
-        write_private(self.path.as_deref(), &*items);
+        write_private(self.path.as_deref(), &*items)
     }
 }
