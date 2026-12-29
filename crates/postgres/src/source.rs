@@ -67,7 +67,8 @@ SELECT n.nspname::text, c.relname::text,
              JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
              JOIN pg_catalog.pg_am m ON m.oid = x.relam AND m.amname = 'btree'
              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
-             WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL)
+             WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL),
+       c.relispartition
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'm')
@@ -444,6 +445,7 @@ async fn catalog(tx: &Transaction<'_>, only: Option<&TableRef>) -> Result<Vec<Ta
                 rows: None,
                 indexed: Vec::new(),
                 links: Vec::new(),
+                partition: false,
             }),
         }
     }
@@ -468,6 +470,7 @@ async fn details(tx: &Transaction<'_>, tables: &mut [TableInfo]) -> Result<(), D
             let rows: Option<f64> = row.try_get(2).map_err(failed)?;
             info.rows = rows.map(|n| n as i64);
             info.indexed = row.try_get(3).map_err(failed)?;
+            info.partition = row.try_get(4).map_err(failed)?;
         }
     }
     for row in links {

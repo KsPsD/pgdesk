@@ -1,0 +1,22 @@
+{% extends "layout.html" %}
+{% block title %}{{ name }} 관계도 · pgdesk{% endblock %}
+{% block main %}
+<h1>{{ name }} <small>관계도</small></h1>
+<div class="bar"><a href="{{ data }}">데이터 보기</a><span class="hint">읽을 수 있는 테이블 중 왼쪽 {{ counts.0 }}개가 이 테이블을 가리키고, 이 테이블은 오른쪽 {{ counts.1 }}개를 가리킵니다. 실선은 외래 키, 점선은 컬럼 이름으로 짐작한 것이라 틀릴 수 있습니다.</span></div>
+{% match more %}{% when Some with (href) %}<p><a href="{{ href }}">모두 보기</a></p>{% when None %}{% endmatch %}
+{% if partial %}<p class="warn" role="status">외래 키를 읽지 못해 이름으로 짐작한 것만 보입니다.</p>{% endif %}
+{% if partition %}<p>파티션입니다. 부모에서 물려받은 외래 키는 부모 테이블의 관계도에 나옵니다.</p>{% endif %}
+{% if !own.is_empty() %}<p>자기 참조: {{ own }}</p>{% endif %}
+{% if nodes.is_empty() %}<p>{% if own.is_empty() %}이어진 테이블을 찾지 못했습니다.{% else %}다른 테이블과는 이어지지 않았습니다.{% endif %}</p>{% else %}
+<div class="graph" tabindex="0" role="region" aria-label="관계도">
+<svg viewBox="0 0 {{ wide }} {{ tall }}" width="{{ wide }}" height="{{ tall }}" role="group" aria-label="{{ name }} 과 이어진 테이블">
+<defs><marker id="tip" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L8 4L0 8Z"/></marker></defs>
+{% for l in lines %}<path class="line{% if l.guessed %} guessed{% endif %}" d="{{ l.d }}" marker-end="url(#tip)"/>
+{% endfor %}
+{% for n in nodes %}{% match n.href %}{% when Some with (href) %}<a href="{{ href }}">{% when None %}<g>{% endmatch %}<title>{{ n.full }}</title><rect class="box{% if n.guessed %} guessed{% endif %}" x="{{ n.x + 1 }}" y="{{ n.y }}" width="268" height="46" rx="4"/><text x="{{ n.x + 12 }}" y="{{ n.y + 19 }}">{{ n.name }}</text><text class="note" x="{{ n.x + 12 }}" y="{{ n.y + 36 }}">{{ n.note }}</text>{% if n.href.is_some() %}</a>{% else %}</g>{% endif %}
+{% endfor %}
+<g><title>{{ center.full }}</title><rect class="box center" x="{{ center.x + 1 }}" y="{{ center.y }}" width="268" height="46" rx="4"/><text class="center" x="{{ center.x + 12 }}" y="{{ center.y + 19 }}">{{ center.name }}</text><text class="center" x="{{ center.x + 12 }}" y="{{ center.y + 36 }}">{{ center.note }}</text></g>
+</svg>
+</div>
+{% endif %}
+{% endblock %}

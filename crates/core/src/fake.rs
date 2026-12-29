@@ -29,6 +29,7 @@ fn table(name: &str, columns: Vec<Column>, key: &[&str], rows: Vec<Vec<Value>>) 
             rows: Some(rows.len() as i64),
             indexed: key.iter().take(1).map(ToString::to_string).collect(),
             links: Vec::new(),
+            partition: false,
         },
         rows,
     }

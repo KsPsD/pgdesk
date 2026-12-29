@@ -1,6 +1,7 @@
 //! 로컬 웹 화면. HTML 은 모두 서버에서 만들고 값은 askama 가 이스케이프한다.
 
 mod columns;
+mod graph;
 mod history;
 mod local;
 mod questions;
@@ -25,6 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use columns::HiddenColumns;
+use graph::GraphPage;
 use history::History;
 pub use local::{Error, Server, bind};
 use saved::Saved;
@@ -177,6 +179,7 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
         .route("/", get(home))
         .route("/t/{schema}/{table}", get(table))
         .route("/row/{schema}/{table}", get(compare_row))
+        .route("/graph/{schema}/{table}", get(graph))
         .route("/compare", get(compare_schemas))
         .route("/agents", get(agents))
         .route("/agents/clear", post(clear_agents))
@@ -236,6 +239,15 @@ async fn choose(State(app): Shared, Form(form): Form<ChooseForm>) -> Response {
         }
         Err(e) => (status(&e), e.to_string()).into_response(),
     }
+}
+
+/// 방금 만든 테이블일 수 있으니, 목록에 없으면 한 번 더 읽는다.
+async fn catalog_with(current: &Current, wanted: &TableRef) -> Result<Catalog, DbError> {
+    let tables = catalog(current, false).await?;
+    if tables.iter().any(|t| t.table == *wanted) {
+        return Ok(tables);
+    }
+    catalog(current, true).await
 }
 
 async fn catalog(current: &Current, fresh: bool) -> Result<Catalog, DbError> {
@@ -411,6 +423,33 @@ fn browse_request(
     Ok(request)
 }
 
+#[derive(Deserialize)]
+struct GraphQuery {
+    all: Option<String>,
+}
+
+/// 읽어 둔 목록만 쓴다. 테이블 안의 데이터는 읽지 않는다.
+async fn graph(
+    State(app): Shared,
+    Path((schema, name)): Path<(String, String)>,
+    Params(query): Params<GraphQuery>,
+) -> Response {
+    let current = app.current();
+    let wanted = TableRef { schema, name };
+    let (code, nav, error) = match catalog_with(&current, &wanted).await {
+        Ok(tables) => {
+            let nav = app.nav(&current, &tables, Some(&wanted));
+            if let Some(info) = tables.iter().find(|t| t.table == wanted) {
+                let view = GraphPage::new(nav, &tables, info, query.all.is_some());
+                return page(StatusCode::OK, &view);
+            }
+            (StatusCode::NOT_FOUND, nav, "테이블을 찾을 수 없습니다".into())
+        }
+        Err(e) => (status(&e), app.nav(&current, &[], None), app.explain(&current.name, &e)),
+    };
+    page(code, &HomePage { nav, error: Some(error) })
+}
+
 async fn table(
     State(app): Shared,
     Path((schema, name)): Path<(String, String)>,
@@ -418,11 +457,7 @@ async fn table(
 ) -> Response {
     let current = app.current();
     let wanted = TableRef { schema, name };
-    let mut found = catalog(&current, false).await;
-    if found.as_ref().is_ok_and(|tables| tables.iter().all(|t| t.table != wanted)) {
-        found = catalog(&current, true).await;
-    }
-    let tables = match found {
+    let tables = match catalog_with(&current, &wanted).await {
         Ok(tables) => tables,
         Err(e) => {
             let error = Some(app.explain(&current.name, &e));

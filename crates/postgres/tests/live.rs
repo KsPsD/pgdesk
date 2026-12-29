@@ -402,6 +402,7 @@ async fn catalog_knows_sizes_indexes_and_foreign_keys() {
     assert_eq!(info("people").rows, Some(500));
     assert_eq!(info("parts").rows, Some(100));
     assert_eq!((info("active_people").rows, info("by_text").rows), (None, None));
+    assert!(info("parts_1").partition && !info("parts").partition);
     let mut indexed = info("orders").indexed.clone();
     indexed.sort();
     assert_eq!(indexed, ["id", "person_id"]);

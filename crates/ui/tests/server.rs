@@ -383,3 +383,17 @@ async fn connection_errors_carry_the_hint_but_other_errors_do_not() {
     assert!(!error.contains("터널을 켜세요"));
     assert_eq!(get(port, "/agents").await.0, 200);
 }
+
+#[tokio::test]
+async fn graph_shows_both_directions_and_walks_between_tables() {
+    let port = start().await;
+    assert!(get(port, "/t/demo/customers").await.1.contains("href=\"/graph/demo/customers\""));
+    let (code, text) = get(port, "/graph/demo/customers").await;
+    assert_eq!(code, 200);
+    assert!(text.contains("왼쪽 1개가") && text.contains("order_id → id"));
+    assert!(text.contains("<a href=\"/graph/demo/order_items\">") && !text.contains("모두 보기"));
+    assert!(get(port, "/graph/demo/order_items").await.1.contains("오른쪽 1개를"));
+    let (_, alone) = get(port, "/graph/demo/events_without_key").await;
+    assert!(alone.contains("이어진 테이블을 찾지 못했습니다"));
+    assert_eq!(get(port, "/graph/demo/nope").await.0, 404);
+}

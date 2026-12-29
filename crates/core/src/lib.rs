@@ -9,6 +9,7 @@ pub mod fake;
 mod model;
 mod privacy;
 mod query;
+mod relations;
 mod session;
 mod source;
 
@@ -21,5 +22,6 @@ pub use privacy::is_private;
 pub use query::{
     BrowseRequest, Filter, FilterOp, Sort, SqlQuery, browse_sql, parse_value, slow_reason,
 };
+pub use relations::{Relation, relations};
 pub use session::{Command, Event, Output, RequestId, Session};
 pub use source::{DataSource, DbError, Limits, OpContext};

@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block title %}{{ schema }}.{{ name }} · pgdesk{% endblock %}
 {% block main %}
-<h1><span>{{ schema }}.</span>{{ name }}{% match size %}{% when Some with (size) %} <small>{{ size }}</small>{% when None %}{% endmatch %}</h1>
+<h1><span>{{ schema }}.</span>{{ name }}{% match size %}{% when Some with (size) %} <small>{{ size }}</small>{% when None %}{% endmatch %} <a class="to-graph" href="{{ graph }}">관계도</a></h1>
 <form id="filters" method="get" action="{{ path }}">
   {% match sort %}{% when Some with (by) %}<input type="hidden" name="s" value="{{ by.column }}">{% when None %}<input type="hidden" name="s" value="">{% endmatch %}
   <input type="hidden" name="d" value="{{ self.direction() }}">

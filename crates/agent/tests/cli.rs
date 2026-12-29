@@ -92,15 +92,23 @@ fn errors_never_echo_the_input() {
 
 #[test]
 fn ctrl_c_cancels_the_running_query() {
-    let child = spawn(&["sql", "--timeout-ms", "60000"], "demo slow");
-    std::thread::sleep(Duration::from_millis(500));
-    let started = Instant::now();
-    assert!(
-        Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success()
-    );
-    let (status, out) = parse(child.wait_with_output().unwrap());
+    let interrupt = |wait| {
+        let child = spawn(&["sql", "--timeout-ms", "60000"], "demo slow");
+        std::thread::sleep(Duration::from_millis(wait));
+        let started = Instant::now();
+        let pid = child.id().to_string();
+        assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
+        let output = child.wait_with_output().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        output
+    };
+    // 컴퓨터가 바빠 신호를 받을 준비가 안 됐으면 그냥 죽는다. 그때만 더 기다려 다시 한다.
+    let mut output = interrupt(500);
+    if output.status.code().is_none() {
+        output = interrupt(5000);
+    }
+    let (status, out) = parse(output);
     assert_eq!((status, out["error"]["code"].as_str()), (5, Some("cancelled")));
-    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

@@ -52,6 +52,8 @@ pub struct TableInfo {
     /// 인덱스의 첫 컬럼. 이 컬럼의 비교와 정렬은 전체를 읽지 않아도 된다.
     pub indexed: Vec<String>,
     pub links: Vec<Link>,
+    /// 다른 테이블의 파티션. 되풀이되는 외래 키는 부모에만 적는다.
+    pub partition: bool,
 }
 
 /// 외래 키. `columns` 와 `to_columns` 는 같은 순서로 짝을 이룬다.
