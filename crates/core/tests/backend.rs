@@ -23,7 +23,7 @@ fn table(name: &str) -> TableRef {
 }
 
 fn browse(name: &str, limits: Limits) -> BrowseRequest {
-    BrowseRequest { table: table(name), filters: vec![], after: None, limits }
+    BrowseRequest { table: table(name), filters: vec![], sort: None, after: None, limits }
 }
 
 fn filter(column: &str, op: FilterOp, value: Option<Value>) -> Filter {
@@ -242,4 +242,76 @@ fn other_types_are_shown_as_text_but_compared_as_themselves() {
     assert!(text.starts_with("SELECT t.\"id\"::text,"), "{text}");
     assert!(text.contains("t.\"id\" > $1::text::numeric"), "{text}");
     assert!(text.contains("ORDER BY t.\"id\" LIMIT"), "{text}");
+}
+
+/// 정렬해도 끝까지 넘기면 모든 행이 한 번씩 나온다. `city` 에는 NULL 이 있다.
+#[test]
+fn sorted_pages_return_every_row_once_with_nulls() {
+    for (column, desc) in [("city", false), ("city", true), ("id", true), ("active", false)] {
+        let (session, rx) = start(FakeSource::default());
+        let mut request = browse("customers", Limits { max_rows: 400, ..LIMITS });
+        request.sort = Some(Sort { column: column.into(), desc });
+        let mut rows = Vec::new();
+        for id in 0..20 {
+            let page = read_page(&session, &rx, id, request.clone());
+            request.after = page.next_cursor();
+            rows.extend(page.rows);
+            if request.after.is_none() {
+                break;
+            }
+        }
+        let mut ids: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
+        ids.sort();
+        assert_eq!(ids, (1..=2_500).map(Value::Int).collect::<Vec<_>>(), "{column} {desc}");
+        if column == "city" {
+            assert_eq!(rows[0][2] == Value::Null, desc);
+        }
+    }
+}
+
+#[test]
+fn sorted_sql_continues_after_nulls() {
+    let info = customers();
+    let sql = |desc, after| {
+        let mut request = browse("customers", LIMITS);
+        request.sort = Some(Sort { column: "city".into(), desc });
+        request.after = Some(vec![after, Value::Int(7)]);
+        let text = browse_sql(&info, &request).unwrap().text;
+        text.split(" WHERE ").nth(1).unwrap().to_owned()
+    };
+    let city = || Value::Text("x".into());
+    assert_eq!(
+        sql(false, city()),
+        "((t.\"city\", t.\"id\") > ($1::text, $2::int8) OR t.\"city\" IS NULL) \
+         ORDER BY t.\"city\", t.\"id\" LIMIT 101"
+    );
+    assert_eq!(
+        sql(true, city()),
+        "(t.\"city\", t.\"id\") < ($1::text, $2::int8) \
+         ORDER BY t.\"city\" DESC, t.\"id\" DESC LIMIT 101"
+    );
+    assert!(sql(false, Value::Null).starts_with("t.\"city\" IS NULL AND (t.\"id\") > ($1::int8)"));
+    assert!(
+        sql(true, Value::Null).starts_with("(t.\"city\" IS NOT NULL OR (t.\"id\") < ($1::int8))")
+    );
+}
+
+#[test]
+fn slow_queries_on_big_tables_are_noticed() {
+    let mut info = customers();
+    let slow = |info: &TableInfo, sort: Option<&str>, filters: Vec<Filter>| {
+        let mut request = browse("customers", LIMITS);
+        request.sort = sort.map(|column| Sort { column: column.into(), desc: false });
+        request.filters = filters;
+        slow_reason(info, &request).is_some()
+    };
+    let id = |op| filter("id", op, Some(Value::Int(1)));
+    let name = || filter("name", FilterOp::Eq, Some(Value::Text("a".into())));
+    assert!(!slow(&info, None, vec![]) && !slow(&info, Some("id"), vec![]));
+    assert!(slow(&info, Some("name"), vec![]) && slow(&info, None, vec![name()]));
+    assert!(!slow(&info, None, vec![name(), id(FilterOp::Gt)]));
+    assert!(slow(&info, Some("name"), vec![id(FilterOp::Gt)]));
+    assert!(!slow(&info, Some("name"), vec![id(FilterOp::Eq)]));
+    info.rows = Some(1_000);
+    assert!(!slow(&info, Some("name"), vec![name()]));
 }

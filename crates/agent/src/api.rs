@@ -179,6 +179,14 @@ impl Api {
             "schema": info.table.schema,
             "table": info.table.name,
             "key": info.key,
+            "approx_rows": info.rows,
+            "indexed": info.indexed,
+            "references": info.links.iter().map(|l| json!({
+                "columns": l.columns,
+                "schema": l.to.schema,
+                "table": l.to.name,
+                "to_columns": l.to_columns,
+            })).collect::<Vec<_>>(),
             "columns": columns_json(&info.columns),
         }))
     }
@@ -192,6 +200,7 @@ impl Api {
         let request = BrowseRequest {
             table: info.table.clone(),
             filters,
+            sort: None,
             after: args.after.map(|after| cursor(&info, &after)).transpose()?,
             limits: Limits { max_rows: args.max_rows, max_bytes: args.max_bytes },
         };

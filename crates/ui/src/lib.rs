@@ -1,7 +1,9 @@
 //! 로컬 웹 화면. HTML 은 모두 서버에서 만들고 값은 askama 가 이스케이프한다.
 
+mod columns;
 mod history;
 mod local;
+mod privacy;
 mod security;
 mod view;
 
@@ -12,8 +14,8 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router, middleware};
 use pgdesk_core::{
-    BrowseRequest, CancelHandle, Client, Command, DbError, Filter, FilterOp, Limits, Output,
-    TableInfo, TableRef, browse_sql, parse_value,
+    BrowseRequest, CancelHandle, Client, Command, DbError, Filter, FilterOp, Limits, Output, Sort,
+    TableInfo, TableRef, Value, browse_sql, parse_value, slow_reason,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -21,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use columns::HiddenColumns;
 use history::History;
 pub use local::{Error, Server, bind};
 pub use security::new_token;
@@ -62,6 +65,7 @@ type Catalog = Arc<Vec<TableInfo>>;
 pub(crate) struct App {
     sources: Sources,
     history: History,
+    hidden: HiddenColumns,
     current: Mutex<Arc<Current>>,
     running: Mutex<HashMap<String, CancelHandle>>,
     /// 경로와 조회 조건. 주소에는 번호만 넣어 필터 값이 브라우저 기록에 남지 않게 한다.
@@ -106,8 +110,10 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
     let db = (sources.open)(&name)?;
     let file = |name: &str| sources.folder.as_ref().map(|folder| folder.join(name));
     let history = History::open(file("sql-history.json"));
+    let hidden = HiddenColumns::open(file("hidden-columns.json"));
     let state = Arc::new(App {
         history,
+        hidden,
         sources,
         current: Mutex::new(Arc::new(Current { name, db, catalog: Mutex::default() })),
         running: Mutex::default(),
@@ -119,6 +125,7 @@ pub fn app(sources: Sources, name: String, port: u16, token: String) -> Result<R
         .route("/", get(home))
         .route("/t/{schema}/{table}", get(table))
         .route("/view", post(make_view))
+        .route("/columns", post(hide_columns))
         .route("/source", post(choose))
         .route("/sql", get(sql_page))
         .route("/sql/run", post(run_sql))
@@ -200,6 +207,23 @@ async fn make_view(State(app): Shared, Form(form): Form<ViewForm>) -> Response {
     app.view_url(&form.path, form.query).into_response()
 }
 
+#[derive(Deserialize)]
+struct ColumnsForm {
+    source: String,
+    path: String,
+    /// JSON 배열.
+    hidden: String,
+}
+
+async fn hide_columns(State(app): Shared, Form(form): Form<ColumnsForm>) -> StatusCode {
+    let Ok(hidden) = serde_json::from_str(&form.hidden) else { return StatusCode::BAD_REQUEST };
+    if form.source != app.current().name || !form.path.starts_with("/t/") {
+        return StatusCode::BAD_REQUEST;
+    }
+    app.hidden.set(form.source, form.path, hidden);
+    StatusCode::NO_CONTENT
+}
+
 async fn home(State(app): Shared) -> Response {
     let current = app.current();
     match catalog(&current, true).await {
@@ -220,9 +244,18 @@ async fn sql_page(State(app): Shared) -> Response {
     page(StatusCode::OK, &SqlPage { nav: app.nav(&current, &tables, None), history })
 }
 
-/// `c`, `o`, `v` 가 필터 한 줄, `a` 가 이어 읽을 키 하나다. 모두 되풀이될 수 있다.
-fn read_query(query: &str) -> (Vec<FilterRow>, Vec<String>) {
-    let (mut rows, mut after) = (Vec::<FilterRow>::new(), Vec::new());
+#[derive(Default)]
+struct Query {
+    filters: Vec<FilterRow>,
+    sort: Option<Sort>,
+    forced: bool,
+    after: Vec<Option<String>>,
+}
+
+/// `c`, `o`, `v` 가 필터 한 줄, `s` 와 `d` 가 정렬, `x` 가 느려도 실행, `a` 와 `z`(NULL)가 이어 읽을 위치다.
+fn read_query(query: &str) -> Query {
+    let mut read = Query::default();
+    let rows = &mut read.filters;
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
         let value = value.into_owned();
         match &*name {
@@ -237,18 +270,27 @@ fn read_query(query: &str) -> (Vec<FilterRow>, Vec<String>) {
                     row.value = value;
                 }
             }
-            "a" => after.push(value),
+            "s" if !value.is_empty() => read.sort = Some(Sort { column: value, desc: false }),
+            "d" => {
+                if let Some(sort) = &mut read.sort {
+                    sort.desc = value == "desc";
+                }
+            }
+            "x" => read.forced = true,
+            "a" => read.after.push(Some(value)),
+            "z" => read.after.push(None),
             _ => {}
         }
     }
     rows.retain(|r| !r.column.is_empty());
-    (rows, after)
+    read
 }
 
 fn browse_request(
     info: &TableInfo,
     rows: &[FilterRow],
-    after: &[String],
+    sort: Option<Sort>,
+    after: &[Option<String>],
 ) -> Result<BrowseRequest, DbError> {
     let invalid = |m: &str| DbError::InvalidRequest(m.into());
     let filters = rows
@@ -264,18 +306,26 @@ fn browse_request(
             Ok(Filter { column: row.column.clone(), op, value })
         })
         .collect::<Result<_, DbError>>()?;
-    let after = if after.is_empty() {
-        None
-    } else if after.len() != info.key.len() {
-        return Err(invalid("이어 읽을 위치가 테이블 키와 맞지 않습니다"));
-    } else {
-        let values =
-            info.key.iter().zip(after).map(|(key, text)| {
-                parse_value(info.column(key).ok_or(DbError::Internal)?.ty, text)
-            });
-        Some(values.collect::<Result<Vec<_>, _>>()?)
+    let mut request = BrowseRequest {
+        table: info.table.clone(),
+        filters,
+        sort,
+        after: None,
+        limits: BROWSE_LIMITS,
     };
-    Ok(BrowseRequest { table: info.table.clone(), filters, after, limits: BROWSE_LIMITS })
+    request.validate(info)?;
+    if !after.is_empty() {
+        let order = request.order(info);
+        if after.len() != order.len() {
+            return Err(invalid("이어 읽을 위치가 테이블 키와 맞지 않습니다"));
+        }
+        let values = order.iter().zip(after).map(|(name, text)| match text {
+            Some(text) => parse_value(info.column(name).ok_or(DbError::Internal)?.ty, text),
+            None => Ok(Value::Null),
+        });
+        request.after = Some(values.collect::<Result<Vec<_>, _>>()?);
+    }
+    Ok(request)
 }
 
 async fn table(
@@ -303,9 +353,12 @@ async fn table(
     };
     let id = query.as_deref().and_then(|q| q.strip_prefix("q="));
     let known = id.map(|id| app.view_query(&view::path(&wanted), id));
-    let (rows, after) = read_query(known.as_ref().and_then(|q| q.as_deref()).unwrap_or_default());
+    let asked = read_query(known.as_ref().and_then(|q| q.as_deref()).unwrap_or_default());
+    let after = asked.after;
     let continued = !after.is_empty();
-    let mut view = TablePage::new(nav, info, rows);
+    let mut view = TablePage::new(nav, info, asked.filters);
+    (view.sort, view.forced) = (asked.sort, asked.forced);
+    view.hidden = app.hidden.of(&current.name, &view.path);
     if continued {
         view.first = Some(app.view_url(&view.path, view.query(&[])));
     }
@@ -315,19 +368,27 @@ async fn table(
                 "예전에 만든 주소라 필터를 알 수 없습니다. 다시 거세요".into(),
             ));
         }
-        let request = browse_request(info, &view.filters, &after)?;
+        let request = browse_request(info, &view.filters, view.sort.clone(), &after)?;
         let query = browse_sql(info, &request)?;
         view.sql = query.text;
         view.params = query.params.iter().map(view::text).collect();
+        view.warning = slow_reason(info, &request);
+        // 프로덕션에서는 느릴 조회를 바로 보내지 않고 한 번 더 묻는다.
+        if view.warning.is_some() && view.nav.production && !view.forced {
+            view.forced = true;
+            view.anyway = Some(app.view_url(&view.path, view.query(&[])));
+            return Ok(None);
+        }
         match current.db.browse.call(Command::Browse(request), BROWSE_TIMEOUT).await? {
-            Output::Page(page) => Ok(page),
+            Output::Page(page) => Ok(Some(page)),
             _ => Err(DbError::Internal),
         }
     }
     .await;
     match result {
-        Ok(result) => {
-            view.set_page(&result);
+        Ok(None) => page(StatusCode::OK, &view),
+        Ok(Some(result)) => {
+            view.set_page(&result, info, &tables);
             view.next =
                 result.next_cursor().map(|after| app.view_url(&view.path, view.query(&after)));
             page(StatusCode::OK, &view)
@@ -389,7 +450,13 @@ async fn execute(app: &App, form: RunForm) -> Result<Grid, DbError> {
         (pending, Registered { app, op: form.op })
     };
     match pending.wait().await? {
-        Output::Sql(out) => Ok(Grid::new(&out.columns, &[], &out.rows, out.stop)),
+        Output::Sql(out) => {
+            let mut grid = Grid::new(&out.columns, &[], &out.rows, out.stop);
+            if current.db.production {
+                grid.mask("");
+            }
+            Ok(grid)
+        }
         _ => Err(DbError::Internal),
     }
 }

@@ -11,8 +11,10 @@ mod source;
 
 pub use client::{CancelHandle, Client, Pending};
 pub use model::{
-    Column, ColumnType, Page, RowBuffer, SqlOutcome, Stop, TableInfo, TableRef, Value,
+    Column, ColumnType, Link, Page, RowBuffer, SqlOutcome, Stop, TableInfo, TableRef, Value,
 };
-pub use query::{BrowseRequest, Filter, FilterOp, SqlQuery, browse_sql, parse_value};
+pub use query::{
+    BrowseRequest, Filter, FilterOp, Sort, SqlQuery, browse_sql, parse_value, slow_reason,
+};
 pub use session::{Command, Event, Output, RequestId, Session};
 pub use source::{DataSource, DbError, Limits, OpContext};

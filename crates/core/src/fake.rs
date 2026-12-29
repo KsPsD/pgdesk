@@ -1,8 +1,8 @@
 //! 가짜 데이터. 네트워크나 파일을 쓰지 않는다. SQL 을 해석하지도 않는다.
 
 use crate::{
-    BrowseRequest, Column, ColumnType, DataSource, DbError, Limits, OpContext, Page, RowBuffer,
-    SqlOutcome, TableInfo, TableRef, Value,
+    BrowseRequest, Column, ColumnType, DataSource, DbError, Limits, Link, OpContext, Page,
+    RowBuffer, SqlOutcome, TableInfo, TableRef, Value,
 };
 use std::thread::sleep;
 use std::time::Duration;
@@ -26,6 +26,9 @@ fn table(name: &str, columns: Vec<Column>, key: &[&str], rows: Vec<Vec<Value>>) 
             table: TableRef { schema: "demo".into(), name: name.into() },
             columns,
             key: key.iter().map(ToString::to_string).collect(),
+            rows: Some(rows.len() as i64),
+            indexed: key.iter().take(1).map(ToString::to_string).collect(),
+            links: Vec::new(),
         },
         rows,
     }
@@ -59,7 +62,7 @@ impl Default for FakeSource {
                 vec![Value::Text(format!("event-{}", i % 5)), Value::Text("모의\n기록".into())]
             })
             .collect();
-        Self {
+        let mut source = Self {
             tables: vec![
                 table(
                     "customers",
@@ -92,7 +95,16 @@ impl Default for FakeSource {
                     items,
                 ),
             ],
-        }
+        };
+        // 모의 주문의 번호는 고객의 번호와 같다.
+        source.tables[2].info.links = vec![Link {
+            columns: vec!["order_id".into()],
+            to: TableRef { schema: "demo".into(), name: "customers".into() },
+            to_columns: vec!["id".into()],
+        }];
+        // 큰 테이블의 경고를 볼 수 있게 한다.
+        source.tables[0].info.rows = Some(2_500_000);
+        source
     }
 }
 
@@ -118,14 +130,29 @@ impl DataSource for FakeSource {
             })
             .collect();
 
-        // 모의 행은 이미 키 순서대로 들어 있다.
+        let position = |name: &str| table.info.columns.iter().position(|c| c.name == name);
+        let order: Vec<_> = request.order(&table.info).into_iter().filter_map(position).collect();
+        // 모의 행은 이미 키 순서대로 들어 있다. NULL 은 오름차순에서 끝에 온다.
+        let desc = request.sort.as_ref().is_some_and(|s| s.desc);
+        let rank = |value: &Value| (*value == Value::Null, value.clone());
+        let compare = |a: &[Value], b: &[Value]| {
+            let found = a.iter().map(rank).cmp(b.iter().map(rank));
+            if desc { found.reverse() } else { found }
+        };
+        let place = |row: &[Value]| order.iter().map(|&i| row[i].clone()).collect::<Vec<_>>();
+        let mut rows: Vec<_> = table.rows.iter().collect();
+        if request.sort.is_some() {
+            let by = request.sort.as_ref().and_then(|s| position(&s.column));
+            let full = |row: &[Value]| by.map(|i| row[i].clone()).into_iter().chain(place(row));
+            rows.sort_by(|a, b| {
+                compare(&full(a).collect::<Vec<_>>(), &full(b).collect::<Vec<_>>())
+            });
+        }
         let mut buffer = RowBuffer::new(request.limits);
-        for row in &table.rows {
+        for row in rows {
             ctx.check()?;
-            let after_cursor = request
-                .after
-                .as_ref()
-                .is_none_or(|after| key.iter().map(|&i| &row[i]).gt(after.iter()));
+            let after_cursor =
+                request.after.as_ref().is_none_or(|after| compare(&place(row), after).is_gt());
             if after_cursor
                 && filters.iter().all(|(i, f)| f.matches(&row[*i]))
                 && !buffer.push(row.clone())
@@ -134,7 +161,7 @@ impl DataSource for FakeSource {
             }
         }
         let (rows, stop) = buffer.finish();
-        Ok(Page { columns: table.info.columns.clone(), key, rows, stop })
+        Ok(Page { columns: table.info.columns.clone(), key, order, rows, stop })
     }
 
     fn run_read_only(

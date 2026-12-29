@@ -1,8 +1,10 @@
 {% extends "layout.html" %}
 {% block title %}{{ schema }}.{{ name }} · pgdesk{% endblock %}
 {% block main %}
-<h1><span>{{ schema }}.</span>{{ name }}</h1>
+<h1><span>{{ schema }}.</span>{{ name }}{% match size %}{% when Some with (size) %} <small>{{ size }}</small>{% when None %}{% endmatch %}</h1>
 <form id="filters" method="get" action="{{ path }}">
+  {% match sort %}{% when Some with (by) %}<input type="hidden" name="s" value="{{ by.column }}">{% when None %}<input type="hidden" name="s" value="">{% endmatch %}
+  <input type="hidden" name="d" value="{{ self.direction() }}">
   <div id="filter-rows">
   {% for f in filters %}
     <div class="filter">
@@ -24,6 +26,12 @@
   <button type="button" id="add-filter">필터 추가</button>
   <button class="primary">적용</button>
 </form>
+<details id="columns"><summary>컬럼 고르기{% if !hidden.is_empty() %} · {{ hidden.len() }}개 숨김{% endif %}</summary>
+  <div class="bar">{% for c in columns %}<label><input type="checkbox" value="{{ c }}"{% if !self.is_hidden(c) %} checked{% endif %}> {{ c }}</label>{% endfor %}</div>
+</details>
+{% match warning %}{% when Some with (reason) %}
+<p class="warn" role="status">{{ reason }}. 큰 테이블이라 전체를 읽어 느릴 수 있습니다.{% match anyway %}{% when Some with (href) %} 프로덕션이라 아직 실행하지 않았습니다. <a href="{{ href }}">그래도 조회</a>{% when None %}{% endmatch %}</p>
+{% when None %}{% endmatch %}
 {% match error %}{% when Some with (message) %}<p class="error" role="alert">{{ message }}</p>{% when None %}{% endmatch %}
 {% match grid %}{% when Some with (grid) %}
 <div class="bar">

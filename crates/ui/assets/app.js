@@ -18,6 +18,13 @@ $("#source").addEventListener("change", async (event) => {
   else location.href = "/";
 });
 
+// 필터 값이 주소와 브라우저 기록에 남지 않게 번호로 바꿔 연다.
+const openView = async (path, fields) => {
+  const body = new URLSearchParams({ path, query: new URLSearchParams(fields).toString() });
+  const response = await fetch("/view", { method: "POST", body });
+  if (response.ok) location.href = await response.text();
+};
+
 const filters = $("#filters");
 if (filters) {
   // NULL 조건에는 값이 없다. 이름을 남겨야 줄이 어긋나지 않으므로 readOnly 로 둔다.
@@ -37,13 +44,27 @@ if (filters) {
     $("#filter-rows").append($("#filter-template").content.cloneNode(true));
     $("#filter-rows").lastElementChild.querySelector("select").focus();
   });
-  // 필터 값이 주소와 브라우저 기록에 남지 않게 번호로 바꿔 연다.
-  filters.addEventListener("submit", async (event) => {
+  filters.addEventListener("submit", (event) => {
     event.preventDefault();
-    const query = new URLSearchParams(new FormData(filters)).toString();
-    const body = new URLSearchParams({ path: filters.getAttribute("action"), query });
-    const response = await fetch("/view", { method: "POST", body });
-    if (response.ok) location.href = await response.text();
+    openView(filters.getAttribute("action"), new FormData(filters));
+  });
+  document.addEventListener("click", (event) => {
+    const sort = event.target.closest("button.sort");
+    if (!sort) return;
+    const next = sort.dataset.next;
+    filters.elements.namedItem("s").value = next && sort.closest("th").dataset.name;
+    filters.elements.namedItem("d").value = next;
+    filters.requestSubmit();
+  });
+  $("#columns").addEventListener("change", (event) => {
+    const boxes = [...$("#columns").querySelectorAll("input")];
+    const table = $(".grid table");
+    const at = [...(table?.tHead.rows[0].cells ?? [])].findIndex((th) => th.dataset.name === event.target.value);
+    if (at >= 0) for (const row of table.rows) row.cells[at].hidden = !event.target.checked;
+    const hidden = boxes.filter((box) => !box.checked).map((box) => box.value);
+    $("#columns summary").textContent = "컬럼 고르기" + (hidden.length ? ` · ${hidden.length}개 숨김` : "");
+    const fields = { source: $("#source").value, path: filters.getAttribute("action"), hidden: JSON.stringify(hidden) };
+    fetch("/columns", { method: "POST", body: new URLSearchParams(fields) });
   });
   document.querySelectorAll("#filter-rows .filter").forEach(sync);
 }
@@ -115,20 +136,45 @@ const pretty = (text) => {
     return text;
   }
 };
+// 가린 셀은 title 이 없다.
+const full = (td) => td.dataset.value ?? td.title;
+// 이 행에서 외래 키로 이어진 곳. 값이 하나라도 NULL 이면 이어지지 않는다.
+const linksOf = (td) => {
+  const heads = [...td.closest("table").tHead.rows[0].cells];
+  const value = (name) => td.parentElement.cells[heads.findIndex((th) => th.dataset.name === name)];
+  return JSON.parse(heads[td.cellIndex].dataset.links ?? "[]")
+    .filter((link) => link.pairs.every(([from]) => !value(from).classList.contains("null")))
+    .map((link) => ({
+      to: link.to,
+      open: () => openView(link.path, link.pairs.flatMap(([from, to]) => [["c", to], ["o", "eq"], ["v", full(value(from))]])),
+    }));
+};
 const csv = (table) => {
   const quote = (text) => `"${text.replaceAll('"', '""')}"`;
-  const heads = [...table.tHead.rows[0].cells].map((th) => quote(th.dataset.name));
+  const shown = (cells) => [...cells].filter((c) => !c.hidden);
+  const heads = shown(table.tHead.rows[0].cells).map((th) => quote(th.dataset.name));
   const rows = [...table.tBodies[0].rows].map((row) =>
     // NULL 은 빈칸, 빈 문자열은 "" 로 구분한다.
-    [...row.cells].map((td) => (td.classList.contains("null") ? "" : quote(td.title))).join(","),
+    shown(row.cells).map((td) => (td.classList.contains("null") ? "" : quote(full(td)))).join(","),
   );
   return [heads.join(","), ...rows].join("\r\n");
 };
 document.addEventListener("click", (event) => {
   const td = event.target.closest(".grid td");
-  if (td && getSelection().isCollapsed) {
+  if (td && event.target.closest(".go")) {
+    linksOf(td)[0]?.open();
+  } else if (td && getSelection().isCollapsed) {
     cell.querySelector("strong").textContent = td.closest("table").tHead.rows[0].cells[td.cellIndex].dataset.name;
-    cell.querySelector("pre").textContent = pretty(td.title);
+    cell.querySelector("pre").textContent = pretty(full(td));
+    $("#cell-links").replaceChildren(
+      ...linksOf(td).map((link) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = `${link.to} 에서 찾기`;
+        button.addEventListener("click", link.open);
+        return button;
+      }),
+    );
     cell.showModal();
   } else if (event.target === cell || event.target.closest("#cell .close")) {
     cell.close();

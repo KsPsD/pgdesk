@@ -1,9 +1,10 @@
 use crate::Connection;
 use crate::ssh::{self, Ssh};
 use pgdesk_core::{
-    BrowseRequest, Column, ColumnType, DataSource, DbError, Limits, OpContext, Page, RowBuffer,
-    SqlOutcome, TableInfo, TableRef, Value, browse_sql,
+    BrowseRequest, Column, ColumnType, DataSource, DbError, Limits, Link, OpContext, Page,
+    RowBuffer, SqlOutcome, TableInfo, TableRef, Value, browse_sql,
 };
+use std::collections::HashMap;
 use std::error::Error as _;
 use std::pin::pin;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
-use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, Transaction};
+use tokio_postgres::{CancelToken, Client, Row, SimpleQueryMessage, Transaction};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// 취소 신호를 확인하는 간격.
@@ -50,6 +51,44 @@ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
   AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
   AND ($1::text IS NULL OR (n.nspname = $1::text AND c.relname = $2::text))
 ORDER BY n.nspname, c.relname, a.attnum";
+
+/// 테이블마다 대략적인 행 수와, 조건 없는 B-tree 인덱스의 첫 컬럼.
+/// 파티션 테이블은 자체 통계가 없을 수 있어 바로 아래 파티션을 더한다.
+const DETAILS: &str = "
+SELECT n.nspname::text, c.relname::text,
+       CASE WHEN c.relkind = 'p' AND c.reltuples <= 0 THEN (
+                SELECT pg_catalog.sum(p.reltuples) FILTER (WHERE p.reltuples >= 0)
+                FROM pg_catalog.pg_inherits h JOIN pg_catalog.pg_class p ON p.oid = h.inhrelid
+                WHERE h.inhparent = c.oid)
+            WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 THEN c.reltuples
+       END::float8,
+       ARRAY(SELECT DISTINCT a.attname::text
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
+             JOIN pg_catalog.pg_am m ON m.oid = x.relam AND m.amname = 'btree'
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+             WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL)
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'm')
+  AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'";
+
+/// 외래 키. 파티션마다 되풀이되는 것은 뺀다.
+const LINKS: &str = "
+SELECT n.nspname::text, c.relname::text, tn.nspname::text, t.relname::text,
+       ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(k.conkey) WITH ORDINALITY AS p(num, pos)
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = p.num
+             ORDER BY p.pos),
+       ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(k.confkey) WITH ORDINALITY AS p(num, pos)
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = p.num
+             ORDER BY p.pos)
+FROM pg_catalog.pg_constraint k
+JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_catalog.pg_class t ON t.oid = k.confrelid
+JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+WHERE k.contype = 'f' AND k.conparentid = 0
+ORDER BY k.conname";
 
 /// 읽기 전용 트랜잭션으로도 막지 못하는 권한. `COPY … TO PROGRAM` 이 대표적이다.
 const TOO_POWERFUL: &str = "
@@ -396,10 +435,42 @@ async fn catalog(tx: &Transaction<'_>, only: Option<&TableRef>) -> Result<Vec<Ta
                 table,
                 columns: vec![column],
                 key: row.try_get(6).map_err(failed)?,
+                rows: None,
+                indexed: Vec::new(),
+                links: Vec::new(),
             }),
         }
     }
     Ok(tables)
+}
+
+/// 목록 화면에 쓰는 나머지 정보. 한 테이블을 읽을 때는 필요 없다.
+async fn details(tx: &Transaction<'_>, tables: &mut [TableInfo]) -> Result<(), DbError> {
+    let mut found: HashMap<TableRef, &mut TableInfo> =
+        tables.iter_mut().map(|info| (info.table.clone(), info)).collect();
+    let named = |row: &Row, at: usize| -> Result<TableRef, DbError> {
+        Ok(TableRef {
+            schema: row.try_get(at).map_err(failed)?,
+            name: row.try_get(at + 1).map_err(failed)?,
+        })
+    };
+    for row in tx.query(DETAILS, &[]).await.map_err(failed)? {
+        if let Some(info) = found.get_mut(&named(&row, 0)?) {
+            let rows: Option<f64> = row.try_get(2).map_err(failed)?;
+            info.rows = rows.map(|n| n as i64);
+            info.indexed = row.try_get(3).map_err(failed)?;
+        }
+    }
+    for row in tx.query(LINKS, &[]).await.map_err(failed)? {
+        if let Some(info) = found.get_mut(&named(&row, 0)?) {
+            info.links.push(Link {
+                to: named(&row, 2)?,
+                columns: row.try_get(4).map_err(failed)?,
+                to_columns: row.try_get(5).map_err(failed)?,
+            });
+        }
+    }
+    Ok(())
 }
 
 type Rows = (Vec<Vec<Value>>, Option<pgdesk_core::Stop>);
@@ -479,7 +550,11 @@ async fn read_cursor(
 
 impl DataSource for PgSource {
     fn tables(&mut self, ctx: &OpContext) -> Result<Vec<TableInfo>, DbError> {
-        self.run(ctx, async |tx| catalog(tx, None).await)
+        self.run(ctx, async |tx| {
+            let mut tables = catalog(tx, None).await?;
+            details(tx, &mut tables).await?;
+            Ok(tables)
+        })
     }
 
     fn browse(&mut self, request: &BrowseRequest, ctx: &OpContext) -> Result<Page, DbError> {
@@ -500,7 +575,9 @@ impl DataSource for PgSource {
                 })
                 .collect();
             let (rows, stop) = read_portal(tx, &query.text, &params, request.limits).await?;
-            Ok(Page { key: info.key_positions(), columns: info.columns, rows, stop })
+            let position = |name: &str| info.columns.iter().position(|c| c.name == name);
+            let order = request.order(&info).into_iter().filter_map(position).collect();
+            Ok(Page { key: info.key_positions(), order, columns: info.columns, rows, stop })
         })
     }
 

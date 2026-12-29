@@ -1,7 +1,7 @@
 use crate::Limits;
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableRef {
     pub schema: String,
     pub name: String,
@@ -47,6 +47,19 @@ pub struct TableInfo {
     pub columns: Vec<Column>,
     /// NOT NULL 이고 유일한 키. 비어 있으면 다음 페이지를 안정적으로 넘길 수 없다.
     pub key: Vec<String>,
+    /// 통계에 적힌 대략적인 행 수. 뷰이거나 통계가 없으면 `None`.
+    pub rows: Option<i64>,
+    /// 인덱스의 첫 컬럼. 이 컬럼의 비교와 정렬은 전체를 읽지 않아도 된다.
+    pub indexed: Vec<String>,
+    pub links: Vec<Link>,
+}
+
+/// 외래 키. `columns` 와 `to_columns` 는 같은 순서로 짝을 이룬다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub columns: Vec<String>,
+    pub to: TableRef,
+    pub to_columns: Vec<String>,
 }
 
 impl TableInfo {
@@ -97,6 +110,8 @@ pub enum Stop {
 pub struct Page {
     pub columns: Vec<Column>,
     pub key: Vec<usize>,
+    /// 이어 읽을 위치를 이루는 컬럼. 정렬 컬럼과 키이고, 키가 없는 테이블이면 비어 있다.
+    pub order: Vec<usize>,
     pub rows: Vec<Vec<Value>>,
     pub stop: Option<Stop>,
 }
@@ -104,11 +119,11 @@ pub struct Page {
 impl Page {
     /// `row` 다음부터 이어 읽을 위치. 키가 없는 테이블이면 `None`.
     pub fn cursor_after(&self, row: usize) -> Option<Vec<Value>> {
-        if self.key.is_empty() {
+        if self.order.is_empty() {
             return None;
         }
         let row = self.rows.get(row)?;
-        Some(self.key.iter().map(|&i| row[i].clone()).collect())
+        Some(self.order.iter().map(|&i| row[i].clone()).collect())
     }
 
     pub fn next_cursor(&self) -> Option<Vec<Value>> {

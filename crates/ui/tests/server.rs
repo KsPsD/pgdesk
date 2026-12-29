@@ -213,3 +213,51 @@ async fn production_is_marked_and_history_belongs_to_each_source() {
     assert_eq!(post(port, "/sql/history/clear", "").await.0, 204);
     assert!(!get(port, "/sql").await.1.contains("class=\"past\""));
 }
+
+#[tokio::test]
+async fn sorting_warns_on_test_and_asks_first_on_production() {
+    let port = start().await;
+    let by_name = "c=&s=name&d=desc";
+    let (_, text) = view(port, "/t/demo/customers", by_name).await;
+    assert!(text.contains("약 250만 행") && text.contains("인덱스가 없는 컬럼으로 정렬"));
+    assert!(text.contains("고객-2500") && text.contains("aria-sort=\"descending\""));
+    let link = text.split("rel=\"next\"").next().unwrap().rsplit("<a href=\"").next().unwrap();
+    let (_, second) = get(port, link.split('"').next().unwrap()).await;
+    assert!(second.contains("고객-2400") && !second.contains("고객-2401"));
+    // NULL 다음부터 이어 읽는다.
+    let (_, nulls) = view(port, "/t/demo/customers", "s=city&d=desc&z=&a=2400").await;
+    assert!(nulls.contains("고객-2396") && !nulls.contains("고객-2400"));
+
+    assert_eq!(post(port, "/source", "source=live").await.0, 204);
+    let (code, asked) = view(port, "/t/demo/customers", by_name).await;
+    assert_eq!(code, 200);
+    assert!(asked.contains("아직 실행하지 않았습니다") && !asked.contains("고객-2500"));
+    let link = asked.split("\">그래도 조회").next().unwrap().rsplit('"').next().unwrap();
+    assert!(get(port, link).await.1.contains("고객-2500"));
+}
+
+#[tokio::test]
+async fn private_columns_are_covered_only_on_production() {
+    let port = start().await;
+    let (_, open) = get(port, "/t/demo/customers").await;
+    assert!(open.contains("title=\"고객-0001\"") && !open.contains("•••"));
+    assert_eq!(post(port, "/source", "source=live").await.0, 204);
+    let (_, covered) = get(port, "/t/demo/customers").await;
+    assert!(covered.contains("data-value=\"고객-0001\">•••"));
+    assert!(!covered.contains("title=\"고객-0001\"") && !covered.contains(">고객-0001"));
+    assert!(covered.contains("title=\"가상시\""));
+}
+
+#[tokio::test]
+async fn hidden_columns_are_remembered_and_links_go_both_ways() {
+    let port = start().await;
+    let body = |source| format!("source={source}&path=/t/demo/customers&hidden=[\"city\"]");
+    assert_eq!(post(port, "/columns", &body("other")).await.0, 400);
+    assert_eq!(post(port, "/columns", &body("demo")).await.0, 204);
+    let (_, text) = get(port, "/t/demo/customers").await;
+    assert!(text.contains("title=\"가상시\" hidden") && text.contains("1개 숨김"));
+    assert!(text.contains("order_items.order_id") && !text.contains("class=\"go\""));
+    let (_, items) = get(port, "/t/demo/order_items").await;
+    assert!(items.contains("customers.id") && items.contains("class=\"go\""));
+    assert!(!items.contains("개 숨김"));
+}

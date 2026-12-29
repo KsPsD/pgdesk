@@ -11,7 +11,7 @@ INSERT INTO app.people SELECT i, 'user-' || i, (ARRAY['sad','ok','happy',NULL])[
   '2020-01-01 00:00:00+00'::timestamptz + i * interval '1 day', ARRAY['a', 'b,' || i], jsonb_build_object('n', i),
   ('00000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid, i % 2 = 0, '\x00ff' FROM generate_series(1, 500) i;
 
-CREATE TABLE app.by_time (at timestamptz, n numeric, PRIMARY KEY (at, n));
+CREATE TABLE app.by_time (at timestamptz, n numeric, PRIMARY KEY (at, n), UNIQUE (n, at));
 INSERT INTO app.by_time SELECT '2024-01-01'::timestamptz + (i / 3) * interval '1.000001 second', i % 3 + 0.5 FROM generate_series(0, 299) i;
 -- 글자로 정렬하면 순서가 틀리는 키
 CREATE TABLE app.by_numeric (n numeric PRIMARY KEY);
@@ -30,6 +30,17 @@ CREATE SEQUENCE app.counter;
 CREATE TABLE app.writable (id int PRIMARY KEY);
 CREATE TABLE app.wide AS SELECT i AS id, repeat('x', 100000) AS body FROM generate_series(1, 300) i;
 
+-- 외래 키(복합 포함), 인덱스, 통계
+CREATE TABLE app.orders (id int PRIMARY KEY, person_id int REFERENCES app.people, at timestamptz, n numeric,
+  memo text, FOREIGN KEY (n, at) REFERENCES app.by_time (n, at));
+CREATE INDEX ON app.orders (person_id, memo);
+CREATE INDEX ON app.orders (memo) WHERE id > 5;
+CREATE INDEX ON app.orders (lower(memo));
+INSERT INTO app.orders SELECT i, 1 + i % 7 FROM generate_series(1, 200) i;
+CREATE TABLE app.parts (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
+CREATE TABLE app.parts_1 PARTITION OF app.parts FOR VALUES FROM (0) TO (100);
+INSERT INTO app.parts SELECT i, i FROM generate_series(0, 99) i;
+ANALYZE app.people, app.orders, app.parts_1;
 GRANT SELECT ON ALL TABLES IN SCHEMA app TO reader, viewer;
 GRANT USAGE ON SCHEMA app TO viewer;
 GRANT ALL ON app.writable, app.people TO reader;

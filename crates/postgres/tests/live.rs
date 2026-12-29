@@ -106,7 +106,7 @@ async fn every_key_type_pages_through_all_rows_in_server_order() {
     ] {
         let limits = Limits { max_rows: 7, ..LIMITS };
         let mut request =
-            BrowseRequest { table: table(name), filters: vec![], after: None, limits };
+            BrowseRequest { table: table(name), filters: vec![], sort: None, after: None, limits };
         let mut rows = Vec::new();
         loop {
             let page = browse(&client, request.clone()).await;
@@ -139,8 +139,13 @@ async fn filters_compare_with_the_column_type() {
         ("active", FilterOp::Eq, Some(Value::Bool(true)), 250),
     ] {
         let filters = vec![Filter { column: column.into(), op, value }];
-        let request =
-            BrowseRequest { table: table("people"), filters, after: None, limits: LIMITS };
+        let request = BrowseRequest {
+            table: table("people"),
+            filters,
+            sort: None,
+            after: None,
+            limits: LIMITS,
+        };
         assert_eq!(browse(&client, request).await.rows.len(), expected, "{column} {op:?}");
     }
 }
@@ -350,4 +355,63 @@ async fn production_takes_only_accounts_that_cannot_write_and_smaller_limits() {
     let slow = Command::Sql { text: "SELECT 1".into(), limits: small };
     let slow = viewer.call(slow, Duration::from_secs(60)).await;
     assert!(matches!(slow, Err(DbError::InvalidRequest(_))));
+}
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
+async fn sorted_pages_match_the_server_order() {
+    let client = client();
+    for column in ["mood", "balance", "born", "name", "id"] {
+        for desc in [false, true] {
+            let mut request = BrowseRequest {
+                table: table("people"),
+                filters: vec![],
+                sort: Some(Sort { column: column.into(), desc }),
+                after: None,
+                limits: Limits { max_rows: 37, ..LIMITS },
+            };
+            let mut rows = Vec::new();
+            loop {
+                let page = browse(&client, request.clone()).await;
+                request.after = page.next_cursor();
+                rows.extend(page.rows);
+                if request.after.is_none() {
+                    break;
+                }
+            }
+            let way = if desc { "DESC" } else { "ASC" };
+            let text = format!("SELECT * FROM app.people ORDER BY {column} {way}, id {way}");
+            assert_eq!(rows, sql(&client, &text).await.unwrap().rows, "{column} {way}");
+        }
+    }
+    let request = BrowseRequest {
+        table: table("nullable_unique"),
+        filters: vec![],
+        sort: Some(Sort { column: "a".into(), desc: true }),
+        after: None,
+        limits: LIMITS,
+    };
+    assert!(browse(&client, request).await.order.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "실제 서버가 필요하다"]
+async fn catalog_knows_sizes_indexes_and_foreign_keys() {
+    let all = tables(&client()).await;
+    let info = |name: &str| all.iter().find(|t| t.table == table(name)).unwrap();
+    assert_eq!(info("people").rows, Some(500));
+    assert_eq!(info("parts").rows, Some(100));
+    assert_eq!((info("active_people").rows, info("by_text").rows), (None, None));
+    let mut indexed = info("orders").indexed.clone();
+    indexed.sort();
+    assert_eq!(indexed, ["id", "person_id"]);
+    let link = |columns: &[&str], to: &str, to_columns: &[&str]| Link {
+        columns: columns.iter().map(ToString::to_string).collect(),
+        to: table(to),
+        to_columns: to_columns.iter().map(ToString::to_string).collect(),
+    };
+    let links = &info("orders").links;
+    assert_eq!(links.len(), 2);
+    assert!(links.contains(&link(&["person_id"], "people", &["id"])));
+    assert!(links.contains(&link(&["n", "at"], "by_time", &["n", "at"])));
 }

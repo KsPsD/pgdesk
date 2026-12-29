@@ -39,5 +39,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .5rem 0; } code, p
 .grid td { cursor: pointer; }
 dialog { width: min(60rem, 90vw); max-height: 85vh; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; } dialog::backdrop { background: rgb(0 0 0 / .4); }
 #history ul { list-style: none; margin: .5rem 0; padding: 0; max-height: 14rem; overflow: auto; } .past { width: 100%; text-align: left; border: 0; font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; } .past:hover { background: var(--side); }
+h1 small { color: var(--dim); font-size: .85rem; font-weight: 400; }
+.sort { border: 0; padding: 0; background: none; font-weight: inherit; } .sort:hover { color: var(--accent); }
+.go { border: 0; background: none; color: var(--accent); padding: 0 0 0 .4rem; }
+#columns .bar { padding-top: .4rem; gap: .3rem .9rem; } #columns label { white-space: nowrap; }
 [hidden] { display: none !important; }
 @media (max-width: 700px) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--line); max-height: 40vh; } }
